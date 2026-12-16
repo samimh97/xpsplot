@@ -1,0 +1,920 @@
+"""Multi-format XPS parsers and VAMAS exporter (.vms, .vgd, .vgp, .avg, .spe, .txt, .xy, .csv, .kal, .pxt)."""
+
+import io
+import json
+import re
+import struct
+from pathlib import Path
+import numpy as np
+import olefile
+
+
+DEFAULT_HV = 1486.6  # Al K-alpha monochromated (eV)
+
+
+def _to_float(val, default=0.0):
+    try:
+        v = float(val)
+        return v if np.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_int(val, default=0):
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_block(
+    name,
+    x_vals,
+    y_vals,
+    x_type="BE",
+    hv=DEFAULT_HV,
+    element="",
+    transition="",
+    pass_energy=None,
+    dwell_time=None,
+    sweeps=1,
+    scan_mode="FAT",
+    source_format="unknown",
+    regions=None,
+    components=None,
+    metadata=None,
+):
+    x_arr = np.asarray(x_vals, dtype=float)
+    y_arr = np.asarray(y_vals, dtype=float)
+    mask = np.isfinite(x_arr) & np.isfinite(y_arr)
+    x_arr = x_arr[mask]
+    y_arr = y_arr[mask]
+    if x_arr.size < 2:
+        raise ValueError(f"Block '{name}' has fewer than 2 finite points")
+
+    hv_val = float(hv) if hv and 100.0 <= float(hv) <= 20000.0 else DEFAULT_HV
+    if str(x_type).upper().startswith("KE") or "kinetic" in str(x_type).lower():
+        x_ke = x_arr
+        x_be = hv_val - x_ke
+    else:
+        x_be = x_arr
+        x_ke = hv_val - x_be
+
+    # Sort descending in BE (standard XPS convention) if strictly monotonic or mixed
+    order = np.argsort(-x_be)
+    x_be = x_be[order]
+    x_ke = x_ke[order]
+    y_arr = y_arr[order]
+
+    # Infer element/transition from name if omitted
+    if not element:
+        m = re.search(r"\b([A-Z][a-z]?)\s*(1s|2s|2p\d?/?\d?|3s|3p\d?/?\d?|3d\d?/?\d?|4s|4p|4d|4f\d?/?\d?|KLL|LMM|MNN|MVV)\b", name)
+        if m:
+            element = m.group(1)
+            transition = transition or m.group(2)
+
+    return {
+        "name": name or "Spectrum",
+        "element": element,
+        "transition": transition,
+        "hv": hv_val,
+        "pass_energy": pass_energy,
+        "dwell_time": dwell_time,
+        "sweeps": sweeps,
+        "scan_mode": scan_mode,
+        "source_format": source_format,
+        "x_be": x_be.tolist(),
+        "x_ke": x_ke.tolist(),
+        "y": y_arr.tolist(),
+        "regions": regions or [],
+        "components": components or [],
+        "metadata": metadata or {},
+    }
+
+
+# ---------- 1. VAMAS (.vms) ISO-14976 Parser & Exporter ----------
+
+def _parse_casa_comment_lines(comment_lines, hv):
+    """Extract CASA region and CASA comp lines from VAMAS block comments."""
+    regions = []
+    components = []
+    paren_token = re.compile(r"\(\*(.*?)\*\)")
+
+    for line in comment_lines:
+        s = line.strip()
+        if s.startswith("CASA region "):
+            tags = paren_token.findall(s)
+            rest = paren_token.sub(" __TAG__ ", s[len("CASA region "):]).split()
+            # Format: (*Name*) (*Bg*) start_ke end_ke rsf ...
+            nums = []
+            for tok in rest:
+                if tok != "__TAG__":
+                    try:
+                        nums.append(float(tok))
+                    except ValueError:
+                        pass
+            if len(nums) >= 2:
+                # VAMAS Casa regions store start/end in KE
+                e1 = hv - nums[0] if nums[0] < hv else nums[0]
+                e2 = hv - nums[1] if nums[1] < hv else nums[1]
+                regions.append({
+                    "name": tags[0] if len(tags) > 0 else "Region",
+                    "bg_type": tags[1] if len(tags) > 1 else "Shirley",
+                    "e_start": max(e1, e2),
+                    "e_end": min(e1, e2),
+                    "rsf": nums[2] if len(nums) > 2 else 1.0,
+                    "tag": tags[2] if len(tags) > 2 else "",
+                })
+        elif s.startswith("CASA comp "):
+            tags = paren_token.findall(s)
+            # Extract Area, MFWHM, Position numbers
+            m_area = re.search(r"\bArea\s+([0-9eE.+_-]+)", s)
+            m_fw = re.search(r"\bMFWHM\s+([0-9eE.+_-]+)", s)
+            m_pos = re.search(r"\bPosition\s+([0-9eE.+_-]+)", s)
+            m_rsf = re.search(r"\bRSF\s+([0-9eE.+_-]+)", s)
+            if m_area and m_fw and m_pos:
+                pos_raw = float(m_pos.group(1))
+                pos_be = hv - pos_raw if pos_raw < hv else pos_raw
+                components.append({
+                    "name": tags[0] if len(tags) > 0 else "Comp",
+                    "lineshape": (tags[1].lstrip("%&$") if len(tags) > 1 else "GL(30)") or "GL(30)",
+                    "area": float(m_area.group(1)),
+                    "fwhm": float(m_fw.group(1)),
+                    "pos": pos_be,
+                    "rsf": float(m_rsf.group(1)) if m_rsf else 1.0,
+                })
+    return regions, components
+
+
+def parse_vamas(raw_bytes, filename="spectrum.vms"):
+    text = raw_bytes.decode("latin1")
+    lines = [ln.rstrip("\r\n") for ln in text.splitlines()]
+    if not lines or "VAMAS" not in lines[0].upper():
+        raise ValueError("Not a valid VAMAS (.vms) file")
+
+    pos = 0
+
+    def nxt():
+        nonlocal pos
+        if pos >= len(lines):
+            raise ValueError("Unexpected end of VAMAS file")
+        v = lines[pos]
+        pos += 1
+        return v
+
+    format_id = nxt()
+    institution = nxt()
+    instrument = nxt()
+    operator = nxt()
+    experiment_id = nxt()
+    n_comments = _to_int(nxt())
+    global_comments = [nxt() for _ in range(max(0, n_comments))]
+    exp_mode = nxt().strip().upper()
+    scan_mode = nxt().strip().upper()
+
+    is_map = exp_mode in ("MAP", "MAPDP", "MAPSV", "MAPSVDP", "SEM")
+    if is_map:
+        _num_spec_regions = _to_int(nxt())
+        _num_pos = _to_int(nxt())
+        _x_samples = _to_int(nxt())
+        _y_samples = _to_int(nxt())
+    elif exp_mode in ("NORM", "NORMDP"):
+        # ISO-14976 NORM includes num_spectral_regions before n_exp_vars; guard against omitted variant
+        if pos + 2 < len(lines):
+            try:
+                int(lines[pos].strip())
+                int(lines[pos + 1].strip())
+                float_or_str = lines[pos + 2].strip()
+                # If lines[pos+1] is n_exp_vars >= 1 then lines[pos+2] is a label (not 4 trailing ints)
+                # or if n_exp_vars == 0 then lines[pos+2..pos+6] are all integers.
+                if _to_int(lines[pos + 1], -1) > 0:
+                    try:
+                        int(float_or_str)
+                    except ValueError:
+                        _num_spec_regions = _to_int(nxt())
+                else:
+                    # Wait for n_exp_vars == 0: check if there are 6 consecutive ints before non-int
+                    _num_spec_regions = _to_int(nxt())
+            except ValueError:
+                pass
+
+    n_exp_vars = _to_int(nxt())
+    for _ in range(max(0, n_exp_vars)):
+        nxt()
+        nxt()
+
+    for _ in range(4):
+        cnt = _to_int(nxt())
+        if cnt > 0:
+            for _ in range(cnt):
+                nxt()
+
+    n_blocks = _to_int(nxt())
+    blocks = []
+
+    for b_idx in range(n_blocks):
+        block_id = nxt().strip()
+        sample_id = nxt().strip()
+        # Date/time (7 lines)
+        dt_parts = [nxt() for _ in range(7)]
+        b_n_comments = _to_int(nxt())
+        b_comments = [nxt() for _ in range(max(0, b_n_comments))]
+        technique = nxt().strip()
+
+        if is_map:
+            nxt()
+            nxt()
+
+        for _ in range(max(0, n_exp_vars)):
+            nxt()
+
+        source_label = nxt().strip()
+        hv = _to_float(nxt(), DEFAULT_HV)
+        if hv <= 0 or hv > 1e6:
+            hv = DEFAULT_HV
+        nxt()  # strength
+        nxt()  # width x
+        nxt()  # width y
+
+        if is_map:
+            nxt()  # field of view x
+            nxt()  # field of view y
+
+        t_up = technique.upper()
+        if t_up in ("AES DIFF", "AES DIR", "EDX", "ELS", "SNMS ENERGY SPEC", "UPS", "XPS"):
+            nxt()  # incidence polar
+            nxt()  # incidence azimuth
+        elif t_up in ("FABMS", "FABMS ENERGY SPEC", "ISS", "SIMS", "SIMS ENERGY SPEC", "SNMS NEUTRAL", "SNMS ION"):
+            for _ in range(5):
+                nxt()
+
+        analyzer_mode = nxt().strip()
+        pass_energy = _to_float(nxt(), None)
+        if pass_energy and pass_energy > 1e10:
+            pass_energy = None
+        for _ in range(7):
+            nxt()
+
+        species = nxt().strip()
+        transition = nxt().strip()
+        nxt()  # charged particle
+
+        if scan_mode == "REGULAR":
+            ab_label = nxt().strip()
+            ab_units = nxt().strip()
+            ab_start = _to_float(nxt(), 0.0)
+            ab_inc = _to_float(nxt(), 0.1)
+            n_ord = max(1, _to_int(nxt(), 1))
+            ord_labels = []
+            for _ in range(n_ord):
+                ord_labels.append((nxt().strip(), nxt().strip()))
+            n_vars = n_ord
+        else:
+            n_vars = max(2, _to_int(nxt(), 2))
+            ab_label = nxt().strip()
+            ab_units = nxt().strip()
+            ord_labels = [(nxt().strip(), nxt().strip()) for _ in range(n_vars - 1)]
+            n_ord = n_vars - 1
+            ab_start, ab_inc = 0.0, 0.1
+
+        signal_mode = nxt().strip()
+        dwell = _to_float(nxt(), None)
+        if dwell and dwell > 1e10:
+            dwell = None
+        sweeps = max(1, _to_int(nxt(), 1))
+        nxt()  # signal time correction
+        for _ in range(3):
+            nxt()  # sample normal tilt polar, azimuth, rotation
+
+        n_add = _to_int(nxt())
+        for _ in range(max(0, n_add)):
+            nxt()
+            nxt()
+            nxt()
+
+        n_values = _to_int(nxt())
+        n_minmax = n_ord if scan_mode == "REGULAR" else n_vars
+        for _ in range(n_minmax):
+            nxt()  # min
+            nxt()  # max
+
+        raw_nums = []
+        while len(raw_nums) < n_values and pos < len(lines):
+            for tok in lines[pos].split():
+                raw_nums.append(_to_float(tok, 0.0))
+            pos += 1
+
+        if scan_mode == "REGULAR":
+            n_pts = n_values // n_ord
+            x_vals = ab_start + ab_inc * np.arange(n_pts, dtype=float)
+            y_vals = np.array(raw_nums[: n_pts * n_ord], dtype=float).reshape(n_pts, n_ord)[:, 0]
+        else:
+            n_pts = n_values // n_vars
+            mat = np.array(raw_nums[: n_pts * n_vars], dtype=float).reshape(n_pts, n_vars)
+            x_vals = mat[:, 0]
+            y_vals = mat[:, 1]
+
+        regions, components = _parse_casa_comment_lines(b_comments, hv)
+        disp_name = block_id or f"{species} {transition}".strip() or f"Block {b_idx + 1}"
+        if species and transition and species.lower() not in disp_name.lower():
+            disp_name = f"{species} {transition} ({disp_name})"
+
+        blocks.append(
+            _normalize_block(
+                name=disp_name,
+                x_vals=x_vals,
+                y_vals=y_vals,
+                x_type=ab_label,
+                hv=hv,
+                element=species,
+                transition=transition,
+                pass_energy=pass_energy,
+                dwell_time=dwell,
+                sweeps=sweeps,
+                scan_mode=analyzer_mode,
+                source_format="vamas",
+                regions=regions,
+                components=components,
+                metadata={
+                    "institution": institution,
+                    "instrument": instrument,
+                    "sample": sample_id,
+                    "source_label": source_label,
+                    "technique": technique,
+                    "abscissa_label": ab_label,
+                    "abscissa_units": ab_units,
+                    "signal_mode": signal_mode,
+                    "date": "-".join(dt_parts[:3]),
+                },
+            )
+        )
+
+    return {"format": "vamas", "blocks": blocks}
+
+
+def export_vamas(blocks):
+    """Export XPSLab blocks as a valid ISO-14976 VAMAS (.vms) text file (compatible with CasaXPS)."""
+    if not blocks:
+        raise ValueError("No spectrum blocks to export")
+
+    out = [
+        "VAMAS Surface Chemical Analysis Standard Data Transfer Format 1988 May 4",
+        "XPSLab",
+        "XPSLab Workstation",
+        "User",
+        "XPSLab Export",
+        "1",
+        "Casa Info Follows XPSLab Export",
+        "NORM",
+        "IRREGULAR",
+        str(len(blocks)),
+        "1",
+        "Exp Variable",
+        "d",
+        "0",
+        "0",
+        "0",
+        "0",
+        str(len(blocks)),
+    ]
+
+    for b in blocks:
+        hv = float(b.get("hv") or DEFAULT_HV)
+        x_ke = np.asarray(b["x_ke"], dtype=float)
+        y = np.asarray(b["y"], dtype=float)
+        # Write ascending KE (CasaXPS IRREGULAR/REGULAR preference)
+        order = np.argsort(x_ke)
+        x_ke = x_ke[order]
+        y = y[order]
+
+        regions_list = b.get("regions") or []
+        comps_list = b.get("components") or []
+        comments = [
+            "Casa Info Follows",
+            "0",
+            "0",
+            str(len(regions_list)),
+        ]
+        for r in regions_list:
+            k1 = hv - float(r["e_start"])
+            k2 = hv - float(r["e_end"])
+            comments.append(
+                f"CASA region (*{r.get('name', 'Region')}*) (*{r.get('bg_type', 'Shirley')}*) "
+                f"{min(k1, k2):.6g} {max(k1, k2):.6g} {r.get('rsf', 1.0):.6g} 1 0 0 299 542 275 9.3 "
+                f"(*{r.get('name', 'Region')}*) 0"
+            )
+        comments.append(str(len(comps_list)))
+        for idx_c, c in enumerate(comps_list):
+            pos_ke = hv - float(c["pos"])
+            comments.append(
+                f"CASA comp (*{c.get('name', 'Comp')}*) (*{c.get('lineshape', 'GL(30)')}*) "
+                f"Area {float(c['area']):.6g} 0 1e+009 -1 1 "
+                f"MFWHM {float(c['fwhm']):.6g} 0.1 10 -1 1 "
+                f"Position {pos_ke:.6g} 0 3000 -1 1 "
+                f"RSF {float(c.get('rsf', 1.0)):.6g} MASS 0 INDEX {idx_c} (*NoTag*) CONST (**)"
+            )
+
+        out.extend([
+            b.get("name", "Spectrum"),
+            b.get("metadata", {}).get("sample", "Sample"),
+            "2026", "12", "17", "0", "0", "0", "0",
+            str(len(comments)),
+            *comments,
+            "XPS",
+            "0",
+            b.get("metadata", {}).get("source_label", "Al (Mono)"),
+            f"{hv:.4g}",
+            "1e+037", "1e+037", "1e+037",
+            "1e+037", "1e+037",
+            b.get("scan_mode", "FAT"),
+            str(b.get("pass_energy") or "20"),
+            "1e+037", "1e+037", "1e+037", "1e+037", "1e+037", "1e+037", "1e+037",
+            b.get("element") or "Unk",
+            b.get("transition") or "1s",
+            "-1",
+            "2",
+            "Kinetic Energy",
+            "eV",
+            "Intensity",
+            "d",
+            "pulse counting",
+            str(b.get("dwell_time") or "0.1"),
+            str(b.get("sweeps") or 1),
+            "0",
+            "1e+037", "1e+037", "1e+037",
+            "0",
+            str(x_ke.size * 2),
+            f"{float(np.min(x_ke)):.6g}",
+            f"{float(np.max(x_ke)):.6g}",
+            f"{float(np.min(y)):.6g}",
+            f"{float(np.max(y)):.6g}",
+        ])
+        for xv, yv in zip(x_ke, y):
+            out.append(f"{xv:.6g}")
+            out.append(f"{yv:.6g}")
+
+    out.append("end of experiment")
+    return ("\r\n".join(out) + "\r\n").encode("latin1")
+
+
+# ---------- 2. Thermo Scientific / VG Avantage (.vgd / .vgp) OLE2 Parser ----------
+
+def _extract_strings_from_bytes(buf):
+    """Extract UTF-16LE and ASCII text tokens from binary OLE streams."""
+    utf16 = [m.group(0).decode("utf-16le", "ignore") for m in re.finditer(rb"(?:[\x20-\x7e]\x00){3,}", buf)]
+    ascii_s = [m.group(0).decode("ascii", "ignore") for m in re.finditer(rb"[\x20-\x7e]{4,}", buf)]
+    return utf16 + ascii_s
+
+
+def _parse_vgd_metadata(tokens):
+    """Infer Thermo Avantage acquisition metadata (hv, start, step, count, pass energy, name) from OLE tokens."""
+    text = "\n".join(tokens)
+    hv = DEFAULT_HV
+    m_hv = re.search(r"(?:ExcitationEnergy|SourceEnergy|PhotonEnergy|hv)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)", text, re.I)
+    if m_hv:
+        hv = float(m_hv.group(1))
+    elif "mg" in text.lower() and "1253" in text:
+        hv = 1253.6
+
+    pe = None
+    m_pe = re.search(r"(?:PassEnergy|AnalyserPassEnergy)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)", text, re.I)
+    if m_pe:
+        pe = float(m_pe.group(1))
+
+    sweeps = 1
+    m_sw = re.search(r"(?:NumScans|Scans|Sweeps)\s*[=:]\s*([0-9]+)", text, re.I)
+    if m_sw:
+        sweeps = max(1, int(m_sw.group(1)))
+
+    x_start = None
+    x_step = None
+    x_count = None
+    for pat, key in (
+        (r"(?:XStart|StartEnergy|InitialEnergy)\s*[=:]\s*(-?[0-9]+(?:\.[0-9]+)?)", "start"),
+        (r"(?:XStep|StepSize|EnergyStep|Step)\s*[=:]\s*(-?[0-9]+(?:\.[0-9]+)?)", "step"),
+        (r"(?:NumPoints|DataPoints|XCount|NumChannels)\s*[=:]\s*([0-9]+)", "count"),
+    ):
+        m = re.search(pat, text, re.I)
+        if m:
+            if key == "start":
+                x_start = float(m.group(1))
+            elif key == "step":
+                x_step = float(m.group(1))
+            elif key == "count":
+                x_count = int(m.group(1))
+
+    is_ke = bool(re.search(r"Kinetic\s*Energy|EnergyType\s*[=:]\s*KE", text, re.I))
+    name = ""
+    m_name = re.search(r"(?:RegionName|SpectrumName|Element|Name)\s*[=:]\s*([^\r\n;]+)", text, re.I)
+    if m_name:
+        name = m_name.group(1).strip()
+
+    return {
+        "hv": hv,
+        "pass_energy": pe,
+        "sweeps": sweeps,
+        "x_start": x_start,
+        "x_step": x_step,
+        "x_count": x_count,
+        "x_type": "KE" if is_ke else "BE",
+        "name": name,
+    }
+
+
+def _decode_ole_numeric_stream(buf, count_hint=None):
+    """Attempt clean decoding of little-endian float64, float32, or int32 spectral arrays."""
+    candidates = []
+    # Check full-buffer or offset header + payload alignments
+    offsets = [0, 4, 8, 12, 16, 20, 24, 32, 64]
+    for dtype, itemsize in (("<f8", 8), ("<f4", 4), ("<i4", 4)):
+        for off in offsets:
+            rem = len(buf) - off
+            if rem < itemsize * 8:
+                continue
+            if count_hint and rem == count_hint * itemsize:
+                arr = np.frombuffer(buf, dtype=dtype, count=count_hint, offset=off).astype(float)
+                if np.all(np.isfinite(arr)):
+                    return arr, f"{dtype}@+{off}"
+            if off == 0 and rem % itemsize == 0:
+                arr = np.frombuffer(buf, dtype=dtype, offset=0).astype(float)
+                # Plausible XPS intensity check (finite, not absurd float exponents)
+                if np.all(np.isfinite(arr)) and np.max(np.abs(arr)) < 1e12 and np.ptp(arr) > 0:
+                    candidates.append((arr, f"{dtype}@+0"))
+        # If first 4 bytes store count:
+        if len(buf) >= 4 + itemsize * 8:
+            n_hdr = struct.unpack_from("<I", buf, 0)[0]
+            if 8 <= n_hdr <= 100000 and len(buf) - 4 == n_hdr * itemsize:
+                arr = np.frombuffer(buf, dtype=dtype, count=n_hdr, offset=4).astype(float)
+                if np.all(np.isfinite(arr)):
+                    return arr, f"{dtype}@+4(hdr_count)"
+    return candidates[0] if candidates else (None, None)
+
+
+def parse_vgd_vgp(raw_bytes, filename="spectrum.vgd", selected_stream=None):
+    if not olefile.isOleFile(io.BytesIO(raw_bytes)):
+        raise ValueError(f"'{filename}' is not a valid OLE2 Compound Document (.vgd/.vgp)")
+
+    ole = olefile.OleFileIO(io.BytesIO(raw_bytes))
+    try:
+        entries = ole.listdir()
+        ole_streams = []
+        stream_data = {}
+        all_tokens = []
+
+        for entry in entries:
+            path_str = "/".join(entry)
+            data = ole.openstream(entry).read()
+            stream_data[path_str] = data
+            ole_streams.append({"path": path_str, "bytes": len(data)})
+            all_tokens.extend(_extract_strings_from_bytes(data))
+
+        meta = _parse_vgd_metadata(all_tokens)
+
+        # Group streams by parent folder (supports multi-region .vgp project trees!)
+        groups = {}
+        for path_str, data in stream_data.items():
+            parts = path_str.split("/")
+            parent = "/".join(parts[:-1]) if len(parts) > 1 else ""
+            groups.setdefault(parent, {})[parts[-1]] = data
+
+        blocks = []
+        if selected_stream and selected_stream in stream_data:
+            arr, enc = _decode_ole_numeric_stream(stream_data[selected_stream], meta["x_count"])
+            if arr is None:
+                raise ValueError(f"Stream '{selected_stream}' could not be decoded as numeric spectral data")
+            x_vals = _build_x_from_meta(meta, arr.size)
+            blocks.append(
+                _normalize_block(
+                    name=f"{Path(filename).stem} [{selected_stream}]",
+                    x_vals=x_vals,
+                    y_vals=arr,
+                    x_type=meta["x_type"],
+                    hv=meta["hv"],
+                    pass_energy=meta["pass_energy"],
+                    sweeps=meta["sweeps"],
+                    source_format=Path(filename).suffix.lstrip(".").lower() or "vgd",
+                    metadata={"stream": selected_stream, "encoding": enc, "ole_streams": ole_streams},
+                )
+            )
+        else:
+            for parent, leaf_map in groups.items():
+                # Look for explicit YData / Data / Spectrum / Counts streams
+                y_key = None
+                x_key = None
+                for k in leaf_map:
+                    kl = k.lower()
+                    if kl in ("ydata", "y_data", "spectrum", "spectra", "data", "intensity", "counts"):
+                        y_key = k
+                    elif kl in ("xdata", "x_data", "xaxis", "energy"):
+                        x_key = k
+
+                if y_key is None:
+                    # Try any numeric stream matching count_hint or with plausible float length
+                    for k, buf in leaf_map.items():
+                        arr, _ = _decode_ole_numeric_stream(buf, meta["x_count"])
+                        if arr is not None and arr.size >= 16:
+                            y_key = k
+                            break
+
+                if y_key is None:
+                    continue
+
+                grp_tokens = []
+                for buf in leaf_map.values():
+                    grp_tokens.extend(_extract_strings_from_bytes(buf))
+                gmeta = _parse_vgd_metadata(grp_tokens) if grp_tokens else meta
+                if gmeta["x_start"] is None:
+                    gmeta = meta
+
+                y_arr, enc = _decode_ole_numeric_stream(leaf_map[y_key], gmeta["x_count"])
+                if y_arr is None or y_arr.size < 4:
+                    continue
+
+                if x_key:
+                    x_arr, _ = _decode_ole_numeric_stream(leaf_map[x_key], y_arr.size)
+                    if x_arr is None or x_arr.size != y_arr.size:
+                        x_arr = _build_x_from_meta(gmeta, y_arr.size)
+                else:
+                    x_arr = _build_x_from_meta(gmeta, y_arr.size)
+
+                bname = gmeta["name"] or parent or Path(filename).stem
+                blocks.append(
+                    _normalize_block(
+                        name=bname,
+                        x_vals=x_arr,
+                        y_vals=y_arr,
+                        x_type=gmeta["x_type"],
+                        hv=gmeta["hv"],
+                        pass_energy=gmeta["pass_energy"],
+                        sweeps=gmeta["sweeps"],
+                        source_format=Path(filename).suffix.lstrip(".").lower() or "vgd",
+                        metadata={"ole_group": parent or "/", "y_stream": y_key, "encoding": enc},
+                    )
+                )
+
+        if not blocks:
+            stream_names = ", ".join(s["path"] for s in ole_streams[:12])
+            raise ValueError(
+                f"No numeric spectrum stream automatically matched in '{filename}'. "
+                f"Found OLE streams: [{stream_names}]"
+            )
+
+        return {"format": "vgd/vgp", "blocks": blocks, "ole_streams": ole_streams}
+    finally:
+        ole.close()
+
+
+def _build_x_from_meta(meta, n_pts):
+    if meta["x_start"] is not None and meta["x_step"] is not None:
+        return meta["x_start"] + meta["x_step"] * np.arange(n_pts, dtype=float)
+    return np.arange(n_pts, dtype=float)
+
+
+# ---------- 3. VG Avantage / Eclipse ASCII (.avg) ----------
+
+def parse_avg(raw_bytes, filename="spectrum.avg"):
+    text = raw_bytes.decode("latin1")
+    lines = text.splitlines()
+    hv = DEFAULT_HV
+    pe = None
+    sweeps = 1
+    x_start, x_step = 0.0, 0.1
+    x_type = "BE"
+    region_name = Path(filename).stem
+    y_vals = []
+    in_data = False
+
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("$DATA"):
+            in_data = True
+            continue
+        if s.startswith("$") and "=" in s:
+            in_data = False
+            k, v = [p.strip() for p in s[1:].split("=", 1)]
+            ku = k.upper()
+            v_clean = v.strip("'\" ")
+            if "XSTART" in ku or ku == "STARTENERGY":
+                x_start = _to_float(v_clean, x_start)
+            elif "XSTEP" in ku or "STEP" in ku:
+                x_step = _to_float(v_clean, x_step)
+            elif "PASS" in ku:
+                pe = _to_float(v_clean, None)
+            elif "SCAN" in ku or "SWEEP" in ku:
+                sweeps = max(1, _to_int(v_clean, 1))
+            elif "SOURCE" in ku or "PHOTON" in ku or "ENERGY" == ku:
+                val = _to_float(v_clean, None)
+                if val and val > 100:
+                    hv = val
+                elif "mg" in v_clean.lower():
+                    hv = 1253.6
+            elif "AXISLABEL" in ku or "XUNIT" in ku or "ENERGYTYPE" in ku:
+                if "ke" in v_clean.lower() or "kinetic" in v_clean.lower():
+                    x_type = "KE"
+            elif ku in ("TITLE", "NAME", "REGION", "SPACE"):
+                if v_clean:
+                    region_name = v_clean
+            continue
+        if in_data:
+            for tok in s.replace(",", " ").split():
+                try:
+                    y_vals.append(float(tok))
+                except ValueError:
+                    pass
+
+    if len(y_vals) < 2:
+        raise ValueError("No spectral data points found in .avg file")
+
+    x_vals = x_start + x_step * np.arange(len(y_vals), dtype=float)
+    blk = _normalize_block(
+        name=region_name,
+        x_vals=x_vals,
+        y_vals=y_vals,
+        x_type=x_type,
+        hv=hv,
+        pass_energy=pe,
+        sweeps=sweeps,
+        source_format="avg",
+    )
+    return {"format": "avg", "blocks": [blk]}
+
+
+# ---------- 4. PHI MultiPak (.spe) ----------
+
+def parse_spe(raw_bytes, filename="spectrum.spe"):
+    idx_start = raw_bytes.find(b"SOFH")
+    idx_end = raw_bytes.find(b"EOFH")
+    if idx_start == -1 or idx_end == -1 or idx_end <= idx_start:
+        # Try generic ASCII fallback
+        return parse_ascii_xy(raw_bytes, filename=filename, fmt="spe")
+
+    hdr = raw_bytes[idx_start:idx_end].decode("latin1", errors="ignore")
+    payload = raw_bytes[idx_end + 4:]
+    # Strip leading newline/CR after EOFH
+    payload = payload.lstrip(b"\r\n")
+
+    hv = DEFAULT_HV
+    m_src = re.search(r"XRaySource:\s*.*?([0-9]+\.[0-9]+)", hdr, re.I)
+    if m_src:
+        hv = float(m_src.group(1))
+
+    blocks = []
+    # Find SpectralRegDef lines: SpectralRegDef: idx num name pts step start end ...
+    reg_defs = re.findall(r"SpectralRegDef:\s*([^\r\n]+)", hdr)
+    if reg_defs and len(payload) >= 8:
+        offset = 0
+        for r_line in reg_defs:
+            parts = r_line.split()
+            if len(parts) >= 6:
+                rname = parts[2]
+                n_pts = _to_int(parts[3], 0)
+                step = _to_float(parts[4], 0.1)
+                start_e = _to_float(parts[5], 0.0)
+                if n_pts >= 2 and offset + n_pts * 4 <= len(payload):
+                    y_arr = np.frombuffer(payload, dtype="<f4", count=n_pts, offset=offset).astype(float)
+                    offset += n_pts * 4
+                    x_arr = start_e + step * np.arange(n_pts, dtype=float)
+                    blocks.append(
+                        _normalize_block(
+                            name=rname,
+                            x_vals=x_arr,
+                            y_vals=y_arr,
+                            x_type="BE",
+                            hv=hv,
+                            source_format="spe",
+                        )
+                    )
+    if not blocks:
+        # Single float32 payload fallback
+        n_pts = len(payload) // 4
+        if n_pts >= 4:
+            y_arr = np.frombuffer(payload[: n_pts * 4], dtype="<f4").astype(float)
+            if np.all(np.isfinite(y_arr)):
+                blocks.append(
+                    _normalize_block(
+                        name=Path(filename).stem,
+                        x_vals=np.arange(n_pts, dtype=float),
+                        y_vals=y_arr,
+                        x_type="BE",
+                        hv=hv,
+                        source_format="spe",
+                    )
+                )
+    if not blocks:
+        raise ValueError("Could not decode PHI .spe payload")
+    return {"format": "spe", "blocks": blocks}
+
+
+# ---------- 5. ASCII Spectra (.txt, .xy, .csv, .tsv, .dat, .asc, .kal, .pxt) ----------
+
+def parse_ascii_xy(raw_bytes, filename="spectrum.txt", fmt=None):
+    text = raw_bytes.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+
+    hv = DEFAULT_HV
+    x_type = "BE"
+    pe = None
+    col_names = []
+    rows = []
+
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        # Detect metadata in header/comment lines
+        if s.startswith("#") or s.startswith("//") or s.startswith(";") or not re.match(r"^[+-]?(\d|\.\d)", s):
+            low = s.lower()
+            if "kinetic" in low or re.search(r"\bke\b", low):
+                x_type = "KE"
+            elif "binding" in low or re.search(r"\bbe\b", low):
+                x_type = "BE"
+            m_hv = re.search(r"(?:hv|photon|excitation)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)", low)
+            if m_hv:
+                hv = float(m_hv.group(1))
+            m_pe = re.search(r"pass\s*energy\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)", low)
+            if m_pe:
+                pe = float(m_pe.group(1))
+            # Check if header row with column names
+            if not col_names and ("," in s or "\t" in s or len(s.split()) >= 2):
+                cleaned = s.lstrip("#/; ").strip()
+                parts = [p.strip() for p in re.split(r"[,;\t]+", cleaned)] if ("," in cleaned or ";" in cleaned or "\t" in cleaned) else cleaned.split()
+                if len(parts) >= 2 and all(not _is_num(p) for p in parts[:2]):
+                    col_names = parts
+            continue
+
+        # Parse numeric row
+        parts = [p for p in re.split(r"[\s,;]+", s) if p]
+        nums = []
+        ok = True
+        for tok in parts:
+            try:
+                nums.append(float(tok))
+            except ValueError:
+                ok = False
+                break
+        if ok and len(nums) >= 2:
+            rows.append(nums)
+
+    if len(rows) < 2:
+        raise ValueError(f"Could not find at least 2 numeric (X, Y) rows in '{filename}'")
+
+    # Keep rows with matching column width
+    width = min(len(r) for r in rows)
+    mat = np.array([r[:width] for r in rows], dtype=float)
+    x_vals = mat[:, 0]
+
+    # Heuristic: if X spans typical KE > 1200 for C 1s or user didn't tag KE, check label
+    stem = Path(filename).stem
+    ext = fmt or Path(filename).suffix.lstrip(".").lower() or "txt"
+    blocks = []
+    for col_idx in range(1, width):
+        cname = col_names[col_idx] if col_idx < len(col_names) else (stem if width == 2 else f"{stem} col {col_idx}")
+        blocks.append(
+            _normalize_block(
+                name=cname,
+                x_vals=x_vals,
+                y_vals=mat[:, col_idx],
+                x_type=x_type,
+                hv=hv,
+                pass_energy=pe,
+                source_format=ext,
+            )
+        )
+    return {"format": ext, "blocks": blocks}
+
+
+def _is_num(s):
+    try:
+        float(s)
+        return True
+    except ValueError:
+        return False
+
+
+# ---------- Dispatcher ----------
+
+def parse_xps_file(raw_bytes, filename, selected_stream=None):
+    """Auto-detect and parse any supported XPS format (.vms, .vgd, .vgp, .avg, .spe, .txt, .xy, .csv, etc.)."""
+    ext = Path(filename).suffix.lower()
+
+    if ext == ".json":
+        obj = json.loads(raw_bytes.decode("utf-8"))
+        if isinstance(obj, dict) and "blocks" in obj:
+            return {"format": "xpslab.json", "blocks": obj["blocks"]}
+        raise ValueError("JSON file is not an XPSLab project")
+
+    if ext == ".vms" or raw_bytes.lstrip().startswith(b"VAMAS"):
+        return parse_vamas(raw_bytes, filename)
+
+    if ext in (".vgd", ".vgp") or olefile.isOleFile(io.BytesIO(raw_bytes)):
+        return parse_vgd_vgp(raw_bytes, filename, selected_stream=selected_stream)
+
+    if ext == ".avg" or b"$DATA" in raw_bytes[:4096]:
+        return parse_avg(raw_bytes, filename)
+
+    if ext == ".spe" or raw_bytes.lstrip().startswith(b"SOFH"):
+        return parse_spe(raw_bytes, filename)
+
+    return parse_ascii_xy(raw_bytes, filename, fmt=ext.lstrip(".") or "txt")

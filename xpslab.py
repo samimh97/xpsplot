@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""XPSLab — Linux XPS analysis workstation server & CLI launcher."""
+
+import argparse
+import base64
+from http import HTTPStatus
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import socket
+import sys
+import threading
+from urllib.parse import parse_qs, urlparse
+import webbrowser
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent
+WEB_DIR = ROOT / "web"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from backend.parsers import export_vamas, parse_xps_file
+from backend.xps_db import lookup_rsf, query_database
+from backend.xps_engine import (
+    compute_background,
+    evaluate_lineshape,
+    fit_components,
+    pca_svd_denoise,
+    process_spectrum,
+    quantify,
+)
+
+
+def _make_c1s_block(rng, charge_shift=0.80, sample_name="Sample"):
+    """Synthesize a realistic adventitious C 1s calibration spectrum (C-C, C-O, C=O, O-C=O)."""
+    x = np.linspace(296.0, 280.0, 321)
+    y = np.full_like(x, 850.0)
+    y += 16000.0 * evaluate_lineshape(x, 284.8 + charge_shift, 1.20, "GL(30)")  # C-C / C-H
+    y += 4200.0 * evaluate_lineshape(x, 286.3 + charge_shift, 1.30, "GL(30)")   # C-O
+    y += 1800.0 * evaluate_lineshape(x, 287.8 + charge_shift, 1.35, "GL(30)")   # C=O
+    y += 2400.0 * evaluate_lineshape(x, 288.9 + charge_shift, 1.35, "GL(30)")   # O-C=O
+    cum = np.cumsum(np.maximum(y - 850.0, 0.0)[::-1])[::-1]
+    y += 1400.0 * (cum / max(cum[0], 1.0))
+    y += rng.normal(0.0, np.sqrt(np.maximum(y, 1.0)) * 0.45)
+    return {
+        "name": "C 1s (Adventitious Carbon)",
+        "element": "C",
+        "transition": "1s",
+        "hv": 1486.6,
+        "pass_energy": 20.0,
+        "dwell_time": 0.1,
+        "sweeps": 5,
+        "scan_mode": "FAT",
+        "source_format": "demo",
+        "x_be": x.tolist(),
+        "x_ke": (1486.6 - x).tolist(),
+        "y": y.tolist(),
+        "regions": [],
+        "components": [],
+        "metadata": {"sample": sample_name},
+    }
+
+
+def _generate_demo(name):
+    rng = np.random.default_rng(42)
+
+    if name == "tio2_defect":
+        # Ti 2p mixed TiO2 (Ti4+) + Ti2O3 (Ti3+) + O 1s + C 1s with realistic +0.80 eV charging
+        chg = 0.80
+        x = np.linspace(470.0, 452.0, 361)
+        y = np.full_like(x, 1200.0)
+        # Ti4+ doublet (458.7, +5.72 eV, 2:1)
+        y += 18000.0 * evaluate_lineshape(x, 458.7 + chg, 1.1, "GL(30)")
+        y += 9000.0 * evaluate_lineshape(x, 464.42 + chg, 1.8, "GL(30)")
+        # Ti3+ defect doublet (457.0, +5.6 eV, 2:1)
+        y += 4500.0 * evaluate_lineshape(x, 457.0 + chg, 1.3, "GL(30)")
+        y += 2250.0 * evaluate_lineshape(x, 462.6 + chg, 1.7, "GL(30)")
+        # Shirley-like step
+        cum = np.cumsum(np.maximum(y - 1200.0, 0.0)[::-1])[::-1]
+        y += 3200.0 * (cum / max(cum[0], 1.0))
+        y += rng.normal(0.0, np.sqrt(np.maximum(y, 1.0)) * 0.45)
+
+        o1s_x = np.linspace(538.0, 526.0, 241)
+        o1s_y = np.full_like(o1s_x, 900.0)
+        o1s_y += 24000.0 * evaluate_lineshape(o1s_x, 530.0 + chg, 1.15, "GL(30)")
+        o1s_y += 6500.0 * evaluate_lineshape(o1s_x, 531.5 + chg, 1.35, "GL(30)")
+        cum_o = np.cumsum(np.maximum(o1s_y - 900.0, 0.0)[::-1])[::-1]
+        o1s_y += 2100.0 * (cum_o / max(cum_o[0], 1.0))
+        o1s_y += rng.normal(0.0, np.sqrt(np.maximum(o1s_y, 1.0)) * 0.45)
+
+        c1s_blk = _make_c1s_block(rng, charge_shift=chg, sample_name="Reduced TiO2-x (+0.80 eV charged)")
+
+        return {
+            "format": "demo",
+            "blocks": [
+                {
+                    "name": "Ti 2p (TiO2 + Ti3+ defect)",
+                    "element": "Ti",
+                    "transition": "2p",
+                    "hv": 1486.6,
+                    "pass_energy": 20.0,
+                    "dwell_time": 0.1,
+                    "sweeps": 10,
+                    "scan_mode": "FAT",
+                    "source_format": "demo",
+                    "x_be": x.tolist(),
+                    "x_ke": (1486.6 - x).tolist(),
+                    "y": y.tolist(),
+                    "regions": [],
+                    "components": [],
+                    "metadata": {"sample": "Reduced TiO2-x (+0.80 eV charged)"},
+                },
+                {
+                    "name": "O 1s (Lattice O2- + Vacancy/OH)",
+                    "element": "O",
+                    "transition": "1s",
+                    "hv": 1486.6,
+                    "pass_energy": 20.0,
+                    "dwell_time": 0.1,
+                    "sweeps": 5,
+                    "scan_mode": "FAT",
+                    "source_format": "demo",
+                    "x_be": o1s_x.tolist(),
+                    "x_ke": (1486.6 - o1s_x).tolist(),
+                    "y": o1s_y.tolist(),
+                    "regions": [],
+                    "components": [],
+                    "metadata": {"sample": "Reduced TiO2-x (+0.80 eV charged)"},
+                },
+                c1s_blk,
+            ],
+        }
+
+    if name == "mo_oxide":
+        casa_mo = Path(
+            "/home/samim97/Downloads/Casa2323PR1-0-20261216T194621Z-1-001/Casa2323PR1-0/CasaXPS.LBD/Lineshapes/Mo3d-Lineshapes.vms"
+        )
+        if casa_mo.exists():
+            return parse_xps_file(casa_mo.read_bytes(), casa_mo.name)
+        x = np.linspace(240.0, 224.0, 321)
+        y = 800.0 + 14000.0 * evaluate_lineshape(x, 232.6, 1.0, "GL(30)") + 9333.0 * evaluate_lineshape(x, 235.73, 1.0, "GL(30)")
+        y += 6000.0 * evaluate_lineshape(x, 229.4, 1.0, "LA(1.5,2.4,60)") + 4000.0 * evaluate_lineshape(x, 232.55, 1.0, "LA(1.5,2.4,60)")
+        y += rng.normal(0.0, 35.0, size=x.size)
+        return {
+            "format": "demo",
+            "blocks": [{
+                "name": "Mo 3d (MoO3 + MoO2)",
+                "element": "Mo",
+                "transition": "3d",
+                "hv": 1486.6,
+                "pass_energy": 20.0,
+                "dwell_time": 0.1,
+                "sweeps": 5,
+                "scan_mode": "FAT",
+                "source_format": "demo",
+                "x_be": x.tolist(),
+                "x_ke": (1486.6 - x).tolist(),
+                "y": y.tolist(),
+                "regions": [],
+                "components": [],
+                "metadata": {"sample": "MoOx film"},
+            }],
+        }
+
+    # CuO + Cu2O Cu 2p with shake-up satellites + C 1s (+0.65 eV charging)
+    cu_chg = 0.65
+    x = np.linspace(965.0, 926.0, 391)
+    y = np.full_like(x, 1500.0)
+    y += 16000.0 * evaluate_lineshape(x, 933.7 + cu_chg, 1.7, "GL(35)")
+    y += 8000.0 * evaluate_lineshape(x, 953.5 + cu_chg, 1.8, "GL(35)")
+    # Cu2+ shake-up satellites
+    y += 6200.0 * evaluate_lineshape(x, 941.6 + cu_chg, 2.8, "GL(20)")
+    y += 3800.0 * evaluate_lineshape(x, 943.8 + cu_chg, 2.0, "GL(20)")
+    y += 3100.0 * evaluate_lineshape(x, 962.2 + cu_chg, 2.8, "GL(20)")
+    # Cu2O component
+    y += 5500.0 * evaluate_lineshape(x, 932.4 + cu_chg, 1.1, "GL(30)")
+    y += 2750.0 * evaluate_lineshape(x, 952.2 + cu_chg, 1.2, "GL(30)")
+    cum = np.cumsum(np.maximum(y - 1500.0, 0.0)[::-1])[::-1]
+    y += 3800.0 * (cum / max(cum[0], 1.0))
+    y += rng.normal(0.0, np.sqrt(np.maximum(y, 1.0)) * 0.45)
+    c1s_cu = _make_c1s_block(rng, charge_shift=cu_chg, sample_name="Mixed CuO/Cu2O (+0.65 eV charged)")
+    return {
+        "format": "demo",
+        "blocks": [
+            {
+                "name": "Cu 2p (CuO + Cu2O + Satellites)",
+                "element": "Cu",
+                "transition": "2p",
+                "hv": 1486.6,
+                "pass_energy": 20.0,
+                "dwell_time": 0.1,
+                "sweeps": 8,
+                "scan_mode": "FAT",
+                "source_format": "demo",
+                "x_be": x.tolist(),
+                "x_ke": (1486.6 - x).tolist(),
+                "y": y.tolist(),
+                "regions": [],
+                "components": [],
+                "metadata": {"sample": "Mixed CuO/Cu2O (+0.65 eV charged)"},
+            },
+            c1s_cu,
+        ],
+    }
+
+
+class XPSLabHandler(SimpleHTTPRequestHandler):
+    initial_file = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(WEB_DIR), **kwargs)
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def _send_json(self, payload, status=HTTPStatus.OK):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_bytes(self, data, content_type, filename=None):
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0 or length > 100 * 1024 * 1024:
+            raise ValueError("Invalid request body size")
+        return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
+
+        try:
+            if parsed.path == "/api/health":
+                return self._send_json({"ok": True, "initial_file": self.initial_file})
+
+            if parsed.path == "/api/database":
+                q = qs.get("q", [""])[0]
+                cat = qs.get("category", [""])[0]
+                elem = qs.get("element", [""])[0]
+                be_s = qs.get("be", [""])[0]
+                tol_s = qs.get("tol", ["1.5"])[0]
+                src = qs.get("source", ["Al"])[0]
+                be_val = float(be_s) if be_s.strip() else None
+                tol_val = float(tol_s) if tol_s.strip() else 1.5
+                return self._send_json(
+                    query_database(q=q, category=cat, element=elem, be=be_val, tol=tol_val, source=src)
+                )
+
+            if parsed.path == "/api/rsf":
+                el = qs.get("element", [""])[0]
+                orb = qs.get("orbital", [""])[0]
+                src = qs.get("source", ["Al"])[0]
+                return self._send_json({"match": lookup_rsf(el, orb, src)})
+
+            if parsed.path == "/api/demo":
+                name = qs.get("name", ["tio2_defect"])[0]
+                return self._send_json(_generate_demo(name))
+
+            if parsed.path == "/":
+                self.path = "/index.html"
+            return super().do_GET()
+        except Exception as exc:
+            return self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        try:
+            body = self._read_json()
+
+            if parsed.path == "/api/import":
+                if "path" in body and body["path"]:
+                    p = Path(body["path"]).expanduser().resolve()
+                    if not p.is_file():
+                        raise ValueError(f"File not found: {p}")
+                    raw = p.read_bytes()
+                    fname = p.name
+                elif "data_b64" in body and "filename" in body:
+                    raw = base64.b64decode(body["data_b64"])
+                    fname = body["filename"]
+                else:
+                    raise ValueError("Expected filename + data_b64 or local path")
+                return self._send_json(parse_xps_file(raw, fname, selected_stream=body.get("selected_stream")))
+
+            if parsed.path == "/api/background":
+                idx, xr, bg = compute_background(
+                    body["x_be"],
+                    body["y"],
+                    method=body.get("method", "Shirley"),
+                    e_start=body.get("e_start"),
+                    e_end=body.get("e_end"),
+                    avg_width=body.get("avg_width", 1),
+                    params=body.get("params"),
+                )
+                y_sub = np.asarray(body["y"], dtype=float)[idx] - bg
+                # Trapezoidal region area using positive BE integration
+                order = np.argsort(xr)
+                trapz = getattr(np, "trapezoid", None) or np.trapz
+                area = float(trapz(y_sub[order], xr[order]))
+                return self._send_json({
+                    "indices": idx.tolist(),
+                    "x": xr.tolist(),
+                    "bg": bg.tolist(),
+                    "area": area,
+                })
+
+            if parsed.path == "/api/fit":
+                res = fit_components(
+                    body["x_be"],
+                    body["y"],
+                    body["bg"],
+                    body["region_indices"],
+                    body["components"],
+                    evaluate_only=bool(body.get("evaluate_only", False)),
+                )
+                return self._send_json(res)
+
+            if parsed.path == "/api/quantify":
+                res = quantify(
+                    body["items"],
+                    hv=float(body.get("hv", 1486.6)),
+                    tx_exponent=float(body.get("tx_exponent", 0.0)),
+                    eal_exponent=float(body.get("eal_exponent", -0.6)),
+                    use_eal=bool(body.get("use_eal", True)),
+                )
+                return self._send_json(res)
+
+            if parsed.path == "/api/process":
+                res = process_spectrum(
+                    body["x_be"],
+                    body["y"],
+                    op=body["op"],
+                    params=body.get("params"),
+                )
+                return self._send_json(res)
+
+            if parsed.path == "/api/pca":
+                res = pca_svd_denoise(body["matrix"], n_factors=body.get("n_factors", 2))
+                return self._send_json(res)
+
+            if parsed.path == "/api/export/vms":
+                vms_bytes = export_vamas(body["blocks"])
+                return self._send_bytes(vms_bytes, "text/plain; charset=latin1", filename="xpslab-export.vms")
+
+            return self._send_json({"error": f"Unknown endpoint: {parsed.path}"}, status=HTTPStatus.NOT_FOUND)
+        except Exception as exc:
+            return self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+
+
+def find_free_port(preferred=8740):
+    for port in (preferred, 0):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return s.getsockname()[1]
+            except OSError:
+                continue
+    return 8740
+
+
+def main():
+    parser = argparse.ArgumentParser(description="XPSLab — Linux XPS analysis workstation")
+    parser.add_argument("file", nargs="?", help="Optional XPS file (.vms, .vgd, .vgp, .txt, .xy, ...) to open on start")
+    parser.add_argument("--port", type=int, default=8740, help="HTTP port (default 8740)")
+    parser.add_argument("--no-browser", action="store_true", help="Do not open a web browser automatically")
+    args = parser.parse_args()
+
+    if args.file:
+        XPSLabHandler.initial_file = str(Path(args.file).expanduser().resolve())
+
+    port = find_free_port(args.port)
+    server = ThreadingHTTPServer(("127.0.0.1", port), XPSLabHandler)
+    url = f"http://127.0.0.1:{port}"
+    print(f"XPSLab running at {url} (Ctrl+C to stop)")
+
+    if not args.no_browser:
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping XPSLab.")
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

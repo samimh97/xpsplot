@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XPSLab — Linux XPS Analysis Workstation</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">XPS</span> XPSLab <span class="ver">Linux</span></div>
+  <div class="tb-group">
+    <button id="btnOpen" class="primary" title="Open .vgd, .vgp, .vms, .avg, .spe, .txt, .xy, .csv">Open Files</button>
+    <button id="btnOpenPath" title="Open a file by local Linux path">Open Path</button>
+    <select id="demoSelect" title="Load a sample XPS dataset">
+      <option value="">Load Demo…</option>
+      <option value="tio2_defect">Ti 2p + O 1s + C 1s (TiO2 / Ti3+ Defect)</option>
+      <option value="mo_oxide">Mo 3d (MoO3 / MoO2 Mixture)</option>
+      <option value="cu_oxide">Cu 2p + C 1s (CuO / Cu2O + Satellites)</option>
+    </select>
+  </div>
+  <div class="tb-group">
+    <button id="btnSaveProj" title="Save XPSLab project (.xpslab.json)">Save Project</button>
+    <button id="btnExportVms" title="Export all blocks as VAMAS (.vms)">Export .vms</button>
+    <button id="btnExportCsv" title="Export active spectrum + background + fit + components as CSV">Export CSV</button>
+    <button id="btnExportParams" title="Export all component & region fit parameters as CSV">Export Params</button>
+    <button id="btnExportSvg" title="Export spectrum plot as SVG">SVG</button>
+    <button id="btnExportPng" title="Export spectrum plot as PNG">PNG</button>
+  </div>
+  <div class="tb-group">
+    <label class="chk"><input type="checkbox" id="chkReverseBE" checked> Reverse BE</label>
+    <label class="chk"><input type="checkbox" id="chkKE"> Kinetic (KE)</label>
+    <label class="chk"><input type="checkbox" id="chkResidual" checked> Residual</label>
+    <label class="chk"><input type="checkbox" id="chkOverlay"> Overlay Checked</label>
+    <button id="btnResetZoom">Reset Zoom</button>
+  </div>
+  <div class="tb-group">
+    <button id="btnQuickCalC1s" class="accent" title="Detect C 1s (C-C/C-H) peak and calibrate all spectra to 284.80 eV">Calibrate C 1s → 284.8</button>
+    <span id="calOffsetBadge" class="cal-badge" title="Cumulative charge shift applied">Shift: 0.00 eV</span>
+    <button id="btnTheme" title="Switch between Dark and Light interface themes">☀ Light</button>
+  </div>
+  <input type="file" id="fileInput" multiple accept=".vms,.vgd,.vgp,.avg,.spe,.txt,.xy,.csv,.tsv,.dat,.asc,.kal,.pxt,.json" hidden>
+</header>
+
+<main class="workspace">
+  <section class="left-col">
+    <div class="plot-card">
+      <div class="plot-header">
+        <span id="plotTitle" class="plot-title">No spectrum loaded — open a .vgd, .vgp, .vms, .txt, .xy file or choose a Demo</span>
+        <span id="plotCursor" class="plot-cursor">Click spectrum to identify BE · Drag to zoom · Drag region edges</span>
+      </div>
+      <div class="canvas-wrap" id="canvasWrap">
+        <canvas id="xpsCanvas"></canvas>
+      </div>
+    </div>
+
+    <div class="inspector-card">
+      <nav class="tabs" id="inspectorTabs">
+        <button data-tab="regions" class="active">Regions &amp; Background</button>
+        <button data-tab="components">Components &amp; Fit</button>
+        <button data-tab="quant">Quantification</button>
+        <button data-tab="process">Processing &amp; PCA</button>
+        <button data-tab="database">Oxides &amp; Compounds DB</button>
+      </nav>
+
+      <!-- Tab: Regions & Background -->
+      <div class="tab-pane" id="tab-regions">
+        <div class="pane-bar">
+          <button id="btnAddRegion" class="primary">+ Add Region</button>
+          <button id="btnClearRegions" class="danger">Clear Regions</button>
+          <span class="hint">Tip: Drag the shaded region edges directly on the plot to adjust Start/End BE.</span>
+        </div>
+        <div id="regionsTableWrap" class="table-wrap"></div>
+      </div>
+
+      <!-- Tab: Components & Fit -->
+      <div class="tab-pane" id="tab-components" hidden>
+        <div class="pane-bar">
+          <button id="btnAddComp" class="primary">+ Add Peak</button>
+          <button id="btnAddDoublet">+ Add Doublet</button>
+          <button id="btnAddC1sStates" title="Insert C 1s envelope (C-C 284.8, C-O +1.5, C=O +3.0, O-C=O +4.1 eV)">+ C 1s States</button>
+          <button id="btnDupComp" title="Duplicate selected component">Duplicate</button>
+          <button id="btnLockAllFwhm" title="Constrain all components FWHM to match Component 1 (×1.0)">Lock All FWHM</button>
+          <button id="btnFit" class="accent">Fit Components</button>
+          <button id="btnClearComps" class="danger">Clear</button>
+          <span id="fitMetrics" class="metrics"></span>
+        </div>
+        <div class="comp-split">
+          <div id="compsTableWrap" class="table-wrap"></div>
+          <div id="compDetailWrap" class="comp-detail"></div>
+        </div>
+      </div>
+
+      <!-- Tab: Quantification -->
+      <div class="tab-pane" id="tab-quant" hidden>
+        <div class="pane-bar">
+          <label>X-ray Source:
+            <select id="quantSource">
+              <option value="Al">Al Kα (1486.6 eV)</option>
+              <option value="Mg">Mg Kα (1253.6 eV)</option>
+            </select>
+          </label>
+          <label>Quantify by:
+            <select id="quantMode">
+              <option value="regions">Regions across all blocks</option>
+              <option value="components">Components of active block</option>
+            </select>
+          </label>
+          <label class="chk"><input type="checkbox" id="chkEAL" checked> Escape Depth (KE^-0.6)</label>
+          <button id="btnRefreshQuant" class="primary">Recalculate</button>
+          <button id="btnExportQuant">Export Quant CSV</button>
+        </div>
+        <div id="quantTableWrap" class="table-wrap"></div>
+      </div>
+
+      <!-- Tab: Processing & PCA -->
+      <div class="tab-pane" id="tab-process" hidden>
+        <div class="proc-grid">
+          <div class="proc-box">
+            <h4>Charge Calibration (C 1s / Reference)</h4>
+            <div class="form-row">
+              <label>Reference:
+                <select id="calPreset">
+                  <option value="284.8">C 1s C-C/C-H (284.80 eV)</option>
+                  <option value="284.5">C 1s sp² Graphite (284.50 eV)</option>
+                  <option value="292.0">C 1s PTFE CF₂ (292.00 eV)</option>
+                  <option value="84.0">Au 4f₇/₂ (84.00 eV)</option>
+                </select>
+              </label>
+              <label>Measured BE: <input type="number" step="0.01" id="calMeasured" value="285.5"></label>
+              <label>True BE: <input type="number" step="0.01" id="calTarget" value="284.8"></label>
+            </div>
+            <div class="form-row">
+              <label class="chk"><input type="checkbox" id="calAllBlocks" checked> Apply to all blocks</label>
+              <button id="btnDetectC1s">Find C 1s Peak</button>
+              <button id="btnCalibrate" class="primary">Apply Shift</button>
+              <button id="btnResetCal">Reset Shift</button>
+            </div>
+            <div id="calStatus" class="muted">Click any peak on the plot, use Find C 1s Peak, or click Cal on a fitted C-C component.</div>
+          </div>
+          <div class="proc-box">
+            <h4>Smooth / Calculus</h4>
+            <div class="form-row">
+              <label>Savitzky-Golay pts: <input type="number" min="3" step="2" id="sgPts" value="7" style="width:60px"></label>
+              <label>Order: <input type="number" min="1" max="5" id="sgOrd" value="2" style="width:50px"></label>
+              <button id="btnSmooth" class="primary">Smooth</button>
+              <button id="btnDiff">dI/dE</button>
+              <button id="btnRevertRaw">Revert Raw</button>
+            </div>
+          </div>
+          <div class="proc-box">
+            <h4>PCA / SVD Denoise</h4>
+            <div class="form-row">
+              <label>Abstract Factors: <input type="number" min="1" max="20" id="pcaFactors" value="2" style="width:55px"></label>
+              <button id="btnPca" class="primary">Run SVD on Checked Blocks</button>
+            </div>
+            <div id="pcaStatus" class="muted">Check 2+ blocks of equal length in the right pane.</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab: Oxides & Compounds DB -->
+      <div class="tab-pane" id="tab-database" hidden>
+        <div class="pane-bar db-bar">
+          <input type="text" id="dbQuery" placeholder="Search compound, formula, element, note (e.g. TiO2, Fe3O4, Cu2+, CeO2)…" style="min-width:260px;flex:1">
+          <select id="dbCategory">
+            <option value="all">All Categories</option>
+            <option value="oxide" selected>Oxides</option>
+            <option value="hydroxides">Hydroxides &amp; Carbonates</option>
+            <option value="metal">Pure Metals</option>
+            <option value="nitride">Nitrides</option>
+            <option value="carbide">Carbides</option>
+            <option value="sulfide">Sulfides</option>
+            <option value="halide">Halides</option>
+            <option value="polymer">Polymers / Organics</option>
+          </select>
+          <label>BE (eV): <input type="number" step="0.1" id="dbBe" placeholder="any" style="width:76px"></label>
+          <label>± <input type="number" step="0.1" id="dbTol" value="1.5" style="width:55px"></label>
+          <button id="btnDbClearBe">Clear BE</button>
+          <span id="dbCount" class="muted"></span>
+        </div>
+        <div id="dbTableWrap" class="table-wrap"></div>
+      </div>
+    </div>
+  </section>
+
+  <aside class="right-col">
+    <div class="side-header">
+      <span>VAMAS Blocks</span>
+      <button id="btnDelBlock" class="mini danger" title="Remove active block">Delete</button>
+    </div>
+    <div id="blockList" class="block-list"></div>
+    <div id="blockMeta" class="block-meta"></div>
+    <div class="drop-hint" id="dropHint">Drop .vgd, .vgp, .vms, .avg, .spe, .txt, .xy files anywhere</div>
+  </aside>
+</main>
+
+<div id="toast" class="toast" hidden></div>
+
+<script src="plot.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
