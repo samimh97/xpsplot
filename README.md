@@ -1,27 +1,39 @@
-# XPSLab — Linux XPS Analysis Workstation
+# XPSLab — Linux & Web XPS Analysis Workstation
 
-A CasaXPS-inspired X-ray Photoelectron Spectroscopy (XPS) analysis application for Linux.
+A CasaXPS-inspired X-ray Photoelectron Spectroscopy (XPS) analysis application with full Light/Dark themes, interactive peak handles, C 1s charge calibration, multi-format import/export, and a curated oxide/compound chemical-state database.
 
-## Run
+## Run Locally
 ```bash
 xpslab                     # launches the local server and opens your browser
 xpslab path/to/file.vms    # opens a file directly on startup
 ```
 Or directly from the project folder:
 ```bash
+pip install -r requirements.txt
 python3 xpslab.py
 ```
 
+## Deploy Online (Free from GitHub)
+XPSLab uses a Python (`numpy` + `scipy` + `olefile`) calculation backend and binds `$PORT` on `0.0.0.0` automatically when deployed:
+
+- **Render (Blueprint / Python Web Service):**
+  1. Connect your `xpslab` GitHub repository at [dashboard.render.com](https://dashboard.render.com).
+  2. Render detects `render.yaml` (`pip install -r requirements.txt` and `python3 xpslab.py --host 0.0.0.0 --no-browser`) and gives you a public `https://*.onrender.com` URL.
+- **Hugging Face Spaces (Docker):**
+  1. Create a new **Docker** Space at [huggingface.co/new-space](https://huggingface.co/new-space).
+  2. Push this repo (includes `Dockerfile`, which listens on port `7860`).
+
 ## Supported Formats
-- **VAMAS (`.vms`)**: ISO-14976 multi-block import & export (including `CASA region` / `CASA comp` state)
+- **VAMAS (`.vms`)**: ISO-14976 multi-block import & export (`NORM`, `MAP`, `SDPSV`, `CASA region` & `CASA comp` state)
 - **Thermo Scientific / VG Avantage (`.vgd`, `.vgp`)**: OLE2 Structured Storage container parsing (`olefile`)
 - **VG ASCII (`.avg`)**: `$DATA` / `$XSTART` / `$XSTEP` blocks
 - **PHI MultiPak (`.spe`)**: `SOFH`..`EOFH` header + binary payload
 - **ASCII Spectra (`.txt`, `.xy`, `.csv`, `.tsv`, `.dat`, `.asc`, `.kal`, `.pxt`)**
 
 ## Features
+- **C 1s Calibration:** One-click `Calibrate C 1s → 284.8` peak detection + cumulative shift reset across all loaded spectra
 - **Backgrounds:** Shirley, Smart Shirley, Linear, U 2 Tougaard, U 3 Tougaard
-- **Lineshapes & Constrained Fitting:** `GL(m)`, `SGL(m)`, `Voigt`, `LA(a,b,m)`, `LF(a,b,w,m)`, `DS(a)` with spin-orbit doublet constraints (`ΔBE`, area ratio, FWHM linking) and `scipy.optimize.least_squares` error estimates
-- **Quantification:** Atomic % and Weight % (`Area / (RSF * T * EAL)`) with Scofield Al/Mg Kα libraries (`2,450` element/orbital lines)
-- **Processing & PCA:** Charge calibration, Savitzky–Golay smoothing, differentiation (`dI/dE`), and SVD/PCA denoising
-- **Oxides & Compounds Database:** Searchable chemical-state database (`154` curated entries focused on oxides, hydroxides, carbonates, nitrides, carbides, sulfides, halides, and metals) with BE peak matching, plot reference markers, and one-click doublet insertion.
+- **Interactive Peak Fitting & Constraints:** `GL(m)`, `SGL(m)`, `Voigt`, `LA(a,b,m)`, `LF(a,b,w,m)`, `DS(a)` with draggable plot apex/FWHM handles, Min/Max bounds, `Fix` flags, and linked Position/FWHM/Area constraints (`scipy.optimize.least_squares`)
+- **Quantification & Processing:** Atomic % / Weight % (`Area / (RSF * T * EAL)`) with `2,450` Scofield Al/Mg Kα lines, Savitzky–Golay smoothing, differentiation, SVD/PCA denoising
+- **Oxides & Compounds Database:** `154` curated chemical-state entries searchable by compound, element, category, and BE peak match
+- **Full Exports:** Data CSV (Spectrum + Background + FitEnvelope + Residual + Components, no vacant cells), dedicated Fit Parameters CSV (`Export Params`), VAMAS `.vms`, SVG, and PNG.

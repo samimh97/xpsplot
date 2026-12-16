@@ -6,6 +6,7 @@ import base64
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import socket
 import sys
@@ -362,33 +363,39 @@ class XPSLabHandler(SimpleHTTPRequestHandler):
             return self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
 
 
-def find_free_port(preferred=8740):
+def find_free_port(preferred=8740, host="127.0.0.1"):
     for port in (preferred, 0):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
-                s.bind(("127.0.0.1", port))
+                s.bind((host, port))
                 return s.getsockname()[1]
             except OSError:
                 continue
-    return 8740
+    return preferred
 
 
 def main():
-    parser = argparse.ArgumentParser(description="XPSLab — Linux XPS analysis workstation")
+    env_port = os.environ.get("PORT")
+    default_host = os.environ.get("XPSLAB_HOST") or ("0.0.0.0" if env_port else "127.0.0.1")
+    default_port = int(env_port) if env_port else 8740
+
+    parser = argparse.ArgumentParser(description="XPSLab — Linux & Web XPS analysis workstation")
     parser.add_argument("file", nargs="?", help="Optional XPS file (.vms, .vgd, .vgp, .txt, .xy, ...) to open on start")
-    parser.add_argument("--port", type=int, default=8740, help="HTTP port (default 8740)")
+    parser.add_argument("--host", default=default_host, help="Bind host (default 127.0.0.1, or 0.0.0.0 if PORT is set)")
+    parser.add_argument("--port", type=int, default=default_port, help="HTTP port (default $PORT or 8740)")
     parser.add_argument("--no-browser", action="store_true", help="Do not open a web browser automatically")
     args = parser.parse_args()
 
     if args.file:
         XPSLabHandler.initial_file = str(Path(args.file).expanduser().resolve())
 
-    port = find_free_port(args.port)
-    server = ThreadingHTTPServer(("127.0.0.1", port), XPSLabHandler)
-    url = f"http://127.0.0.1:{port}"
-    print(f"XPSLab running at {url} (Ctrl+C to stop)")
+    port = args.port if env_port else find_free_port(args.port, host=args.host)
+    server = ThreadingHTTPServer((args.host, port), XPSLabHandler)
+    display_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
+    url = f"http://{display_host}:{port}"
+    print(f"XPSLab running at http://{args.host}:{port} (Ctrl+C to stop)", flush=True)
 
-    if not args.no_browser:
+    if not args.no_browser and not env_port:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
 
     try:
