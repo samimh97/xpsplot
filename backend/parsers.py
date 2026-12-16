@@ -6,7 +6,10 @@ import re
 import struct
 from pathlib import Path
 import numpy as np
-import olefile
+try:
+    import olefile
+except ImportError:
+    olefile = None
 
 
 DEFAULT_HV = 1486.6  # Al K-alpha monochromated (eV)
@@ -551,6 +554,8 @@ def _decode_ole_numeric_stream(buf, count_hint=None):
 
 
 def parse_vgd_vgp(raw_bytes, filename="spectrum.vgd", selected_stream=None):
+    if olefile is None:
+        raise ValueError("olefile support is unavailable in this environment for .vgd/.vgp files")
     if not olefile.isOleFile(io.BytesIO(raw_bytes)):
         raise ValueError(f"'{filename}' is not a valid OLE2 Compound Document (.vgd/.vgp)")
 

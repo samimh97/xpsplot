@@ -273,8 +273,12 @@ class XPSLabHandler(SimpleHTTPRequestHandler):
                 name = qs.get("name", ["tio2_defect"])[0]
                 return self._send_json(_generate_demo(name))
 
-            if parsed.path == "/":
-                self.path = "/index.html"
+            if parsed.path in ("/", "/index.html"):
+                html_bytes = (ROOT / "index.html").read_bytes()
+                return self._send_bytes(html_bytes, "text/html; charset=utf-8")
+
+            if parsed.path.startswith("/web/"):
+                self.path = parsed.path[4:]
             return super().do_GET()
         except Exception as exc:
             return self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)

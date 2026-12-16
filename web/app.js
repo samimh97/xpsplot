@@ -33,6 +33,7 @@
 
   let compCounter = 1;
   let toastTimer = null;
+  let usePyodide = false;
 
   function toast(msg, isErr) {
     const t = $('#toast');
@@ -44,6 +45,9 @@
   }
 
   async function api(path, body) {
+    if (usePyodide && window.XPSPyodideBridge) {
+      return window.XPSPyodideBridge.call(path, body, (msg) => { $('#plotTitle').textContent = msg; });
+    }
     const opts = body !== undefined
       ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
       : { method: 'GET' };
@@ -1298,10 +1302,25 @@
   async function init() {
     applyTheme(state.theme);
     bind();
-    await refreshDatabase();
     try {
-      const h = await api('/api/health');
-      if (h.initial_file) {
+      let h = null;
+      if (!location.hostname.endsWith('.github.io')) {
+        try {
+          const probe = await fetch('/api/health');
+          const ct = probe.headers.get('Content-Type') || '';
+          if (probe.ok && ct.includes('application/json')) h = await probe.json();
+        } catch (_) {}
+      }
+      if (!h && window.XPSPyodideBridge) {
+        usePyodide = true;
+        if ($('#btnOpenPath')) $('#btnOpenPath').hidden = true;
+        $('#plotTitle').textContent = 'Starting browser Python engine (Pyodide: NumPy + SciPy)…';
+        toast('First load fetches NumPy & SciPy in-browser (~10s)…');
+        await window.XPSPyodideBridge.boot((msg) => { $('#plotTitle').textContent = msg; });
+        h = await api('/api/health');
+      }
+      await refreshDatabase();
+      if (h && h.initial_file) {
         await loadImported(await api('/api/import', { path: h.initial_file }));
       } else {
         await loadImported(await api('/api/demo?name=tio2_defect'));

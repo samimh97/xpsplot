@@ -14,8 +14,12 @@ python3 xpslab.py
 ```
 
 ## Deploy Online (Free from GitHub)
-XPSLab uses a Python (`numpy` + `scipy` + `olefile`) calculation backend and binds `$PORT` on `0.0.0.0` automatically when deployed:
+XPSLab supports **zero-backend GitHub Pages** (in-browser WebAssembly Python via Pyodide) as well as native Python/Docker cloud hosts:
 
+- **GitHub Pages (zero external host):**
+  1. In your GitHub repo (`samimh97/xpsplot`), go to **Settings → Pages**.
+  2. Set **Source** to **Deploy from a branch**, select **`main`** and **`/ (root)`**, and click **Save**.
+  3. Open `https://samimh97.github.io/xpsplot/` — the first load automatically initializes `numpy`, `scipy`, and `olefile` in your browser via Pyodide (~10s).
 - **Render (Blueprint / Python Web Service):**
   1. Connect your `xpslab` GitHub repository at [dashboard.render.com](https://dashboard.render.com).
   2. Render detects `render.yaml` (`pip install -r requirements.txt` and `python3 xpslab.py --host 0.0.0.0 --no-browser`) and gives you a public `https://*.onrender.com` URL.
