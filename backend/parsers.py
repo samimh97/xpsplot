@@ -426,7 +426,7 @@ def export_vamas(blocks):
             "XPS",
             "0",
             b.get("metadata", {}).get("source_label", "Al (Mono)"),
-            f"{hv:.4g}",
+            f"{hv:.8g}",
             "1e+037", "1e+037", "1e+037",
             "1e+037", "1e+037",
             b.get("scan_mode", "FAT"),
@@ -453,8 +453,8 @@ def export_vamas(blocks):
             f"{float(np.max(y)):.6g}",
         ])
         for xv, yv in zip(x_ke, y):
-            out.append(f"{xv:.6g}")
-            out.append(f"{yv:.6g}")
+            out.append(f"{xv:.8g}")
+            out.append(f"{yv:.8g}")
 
     out.append("end of experiment")
     return ("\r\n".join(out) + "\r\n").encode("latin1")
@@ -553,6 +553,105 @@ def _decode_ole_numeric_stream(buf, count_hint=None):
     return candidates[0] if candidates else (None, None)
 
 
+def _parse_oleps_properties(buf):
+    """Parse Microsoft OLE PropertySet ([MS-OLEPS]) named/standard properties cleanly."""
+    props = {}
+    if len(buf) < 48:
+        return props
+    try:
+        n_sec = struct.unpack_from("<I", buf, 24)[0]
+        if n_sec < 1:
+            return props
+        sec_off = struct.unpack_from("<I", buf, 44)[0]
+        if sec_off + 8 > len(buf):
+            return props
+        _sec_size, n_props = struct.unpack_from("<II", buf, sec_off)
+        if n_props > 500 or sec_off + 8 + n_props * 8 > len(buf):
+            return props
+
+        entries = {}
+        for i in range(n_props):
+            pid, po = struct.unpack_from("<II", buf, sec_off + 8 + i * 8)
+            off = sec_off + po
+            if 0 <= off < len(buf):
+                entries[pid] = off
+
+        # Codepage (PID 1): 1200 = UTF-16LE
+        cp = 1200
+        if 1 in entries and entries[1] + 6 <= len(buf):
+            cp = struct.unpack_from("<H", buf, entries[1] + 4)[0]
+
+        # Dictionary (PID 0) maps numeric PIDs -> Thermo property names
+        names = {2: "Title", 3: "Subject", 4: "Author"}
+        if 0 in entries and entries[0] + 4 <= len(buf):
+            d_off = entries[0]
+            cnt = struct.unpack_from("<I", buf, d_off)[0]
+            pos = d_off + 4
+            for _ in range(min(cnt, 300)):
+                if pos + 8 > len(buf):
+                    break
+                pid, slen = struct.unpack_from("<II", buf, pos)
+                pos += 8
+                byte_len = slen * 2 if cp == 1200 else slen
+                if pos + byte_len > len(buf):
+                    break
+                raw_s = buf[pos : pos + byte_len]
+                dec = "utf-16le" if cp == 1200 else "latin1"
+                names[pid] = raw_s.decode(dec, "ignore").rstrip("\x00")
+                pos += byte_len
+                if cp == 1200 and (byte_len % 4):
+                    pos += 4 - (byte_len % 4)
+
+        for pid, off in entries.items():
+            if pid in (0, 1) or off + 6 > len(buf):
+                continue
+            vt = struct.unpack_from("<H", buf, off)[0]
+            val = None
+            if vt == 2 and off + 6 <= len(buf):
+                val = struct.unpack_from("<h", buf, off + 4)[0]
+            elif vt == 3 and off + 8 <= len(buf):
+                val = struct.unpack_from("<i", buf, off + 4)[0]
+            elif vt == 4 and off + 8 <= len(buf):
+                val = float(f"{struct.unpack_from('<f', buf, off + 4)[0]:.6g}")
+            elif vt == 5 and off + 12 <= len(buf):
+                val = float(struct.unpack_from("<d", buf, off + 4)[0])
+            elif vt == 11 and off + 6 <= len(buf):
+                val = bool(struct.unpack_from("<H", buf, off + 4)[0])
+            elif vt in (8, 30, 31) and off + 8 <= len(buf):
+                nch = struct.unpack_from("<I", buf, off + 4)[0]
+                if vt == 31 and off + 8 + nch * 2 <= len(buf):
+                    val = buf[off + 8 : off + 8 + nch * 2].decode("utf-16le", "ignore").rstrip("\x00")
+                elif vt in (8, 30) and off + 8 + nch <= len(buf):
+                    raw_str = buf[off + 8 : off + 8 + nch]
+                    dec = "utf-16le" if (b"\x00" in raw_str and len(raw_str) % 2 == 0) else "latin1"
+                    val = raw_str.decode(dec, "ignore").rstrip("\x00")
+            if val is not None and pid in names:
+                props[names[pid]] = val
+    except Exception:
+        pass
+    return props
+
+
+def _parse_vg_space_axes(buf):
+    """Extract (x_start_ke, x_step_ke) from Thermo Avantage VGSpaceAxes binary stream."""
+    if len(buf) < 16:
+        return None, None
+    # Preferred layout in Avantage VGD/VGP (51 bytes: <dd at offset 30..46)
+    candidates = [len(buf) - 21, 30] if len(buf) >= 46 else []
+    candidates.extend(range(0, len(buf) - 15))
+    seen = set()
+    for off in candidates:
+        if off < 0 or off + 16 > len(buf) or off in seen:
+            continue
+        seen.add(off)
+        x0, dx = struct.unpack_from("<dd", buf, off)
+        if np.isfinite(x0) and np.isfinite(dx) and 1.0 <= x0 <= 5000.0 and 0.001 <= abs(dx) <= 10.0:
+            # Avoid denormalized sub-bit matches by ensuring clean decimal step precision
+            if abs(round(dx, 6) - dx) < 1e-7:
+                return float(x0), float(dx)
+    return None, None
+
+
 def parse_vgd_vgp(raw_bytes, filename="spectrum.vgd", selected_stream=None):
     if olefile is None:
         raise ValueError("olefile support is unavailable in this environment for .vgd/.vgp files")
@@ -565,15 +664,29 @@ def parse_vgd_vgp(raw_bytes, filename="spectrum.vgd", selected_stream=None):
         ole_streams = []
         stream_data = {}
         all_tokens = []
+        global_props = {}
 
         for entry in entries:
             path_str = "/".join(entry)
             data = ole.openstream(entry).read()
             stream_data[path_str] = data
             ole_streams.append({"path": path_str, "bytes": len(data)})
-            all_tokens.extend(_extract_strings_from_bytes(data))
+            if entry[-1].startswith("\x05"):
+                global_props.update(_parse_oleps_properties(data))
+            else:
+                all_tokens.extend(_extract_strings_from_bytes(data))
 
         meta = _parse_vgd_metadata(all_tokens)
+        if global_props.get("SourceEnergy"):
+            meta["hv"] = float(global_props["SourceEnergy"])
+        if global_props.get("PassEnergy"):
+            meta["pass_energy"] = float(global_props["PassEnergy"])
+        if global_props.get("Scans"):
+            meta["sweeps"] = max(1, int(global_props["Scans"]))
+        if global_props.get("DwellTime"):
+            meta["dwell_time"] = float(global_props["DwellTime"])
+        if not meta["name"] and global_props.get("Title"):
+            meta["name"] = str(global_props["Title"]).strip()
 
         # Group streams by parent folder (supports multi-region .vgp project trees!)
         groups = {}
@@ -581,6 +694,11 @@ def parse_vgd_vgp(raw_bytes, filename="spectrum.vgd", selected_stream=None):
             parts = path_str.split("/")
             parent = "/".join(parts[:-1]) if len(parts) > 1 else ""
             groups.setdefault(parent, {})[parts[-1]] = data
+
+        skip_names = {
+            "vgdataaxes", "vgspaceaxes", "vgdatabackmarker", "vgoverlaymarkers",
+            "versioninfo", "numberofentries", "parameters",
+        }
 
         blocks = []
         if selected_stream and selected_stream in stream_data:
@@ -596,6 +714,7 @@ def parse_vgd_vgp(raw_bytes, filename="spectrum.vgd", selected_stream=None):
                     x_type=meta["x_type"],
                     hv=meta["hv"],
                     pass_energy=meta["pass_energy"],
+                    dwell_time=meta.get("dwell_time"),
                     sweeps=meta["sweeps"],
                     source_format=Path(filename).suffix.lstrip(".").lower() or "vgd",
                     metadata={"stream": selected_stream, "encoding": enc, "ole_streams": ole_streams},
@@ -603,19 +722,35 @@ def parse_vgd_vgp(raw_bytes, filename="spectrum.vgd", selected_stream=None):
             )
         else:
             for parent, leaf_map in groups.items():
-                # Look for explicit YData / Data / Spectrum / Counts streams
+                # Skip Windows OLE metadata/audit folders
+                if parent.lower().startswith("audittrail"):
+                    continue
+
+                # Extract per-folder OLEPS properties if present
+                gprops = dict(global_props)
+                for k, buf in leaf_map.items():
+                    if k.startswith("\x05"):
+                        gprops.update(_parse_oleps_properties(buf))
+
+                # Priority match for Thermo Avantage & synthetic Y streams
                 y_key = None
                 x_key = None
-                for k in leaf_map:
-                    kl = k.lower()
-                    if kl in ("ydata", "y_data", "spectrum", "spectra", "data", "intensity", "counts"):
-                        y_key = k
-                    elif kl in ("xdata", "x_data", "xaxis", "energy"):
-                        x_key = k
+                by_lower = {k.lower(): k for k in leaf_map}
+                for cand in ("vgdata", "ydata", "y_data", "spectrum", "spectra", "data", "intensity", "counts"):
+                    if cand in by_lower:
+                        y_key = by_lower[cand]
+                        break
+                for cand in ("xdata", "x_data", "xaxis", "energy"):
+                    if cand in by_lower:
+                        x_key = by_lower[cand]
+                        break
 
                 if y_key is None:
-                    # Try any numeric stream matching count_hint or with plausible float length
+                    # Fallback: try non-metadata numeric streams only (ignore \x05* PropertySets & axes headers)
                     for k, buf in leaf_map.items():
+                        kl = k.lower()
+                        if k.startswith("\x05") or kl in skip_names or "audit" in kl or "marker" in kl:
+                            continue
                         arr, _ = _decode_ole_numeric_stream(buf, meta["x_count"])
                         if arr is not None and arr.size >= 16:
                             y_key = k
@@ -625,13 +760,31 @@ def parse_vgd_vgp(raw_bytes, filename="spectrum.vgd", selected_stream=None):
                     continue
 
                 grp_tokens = []
-                for buf in leaf_map.values():
-                    grp_tokens.extend(_extract_strings_from_bytes(buf))
-                gmeta = _parse_vgd_metadata(grp_tokens) if grp_tokens else meta
+                for k, buf in leaf_map.items():
+                    if not k.startswith("\x05"):
+                        grp_tokens.extend(_extract_strings_from_bytes(buf))
+                gmeta = _parse_vgd_metadata(grp_tokens) if grp_tokens else dict(meta)
                 if gmeta["x_start"] is None:
-                    gmeta = meta
+                    gmeta = dict(meta)
+                if gprops.get("SourceEnergy"):
+                    gmeta["hv"] = float(gprops["SourceEnergy"])
+                if gprops.get("PassEnergy"):
+                    gmeta["pass_energy"] = float(gprops["PassEnergy"])
+                if gprops.get("Scans"):
+                    gmeta["sweeps"] = max(1, int(gprops["Scans"]))
+                if gprops.get("DwellTime"):
+                    gmeta["dwell_time"] = float(gprops["DwellTime"])
 
-                y_arr, enc = _decode_ole_numeric_stream(leaf_map[y_key], gmeta["x_count"])
+                # Decode count hint from VGDataAxes if present (Avantage stores interval count = n_pts - 1)
+                count_hint = gmeta["x_count"]
+                if "vgdataaxes" in by_lower and len(leaf_map[by_lower["vgdataaxes"]]) >= 16:
+                    n_iv = struct.unpack_from("<I", leaf_map[by_lower["vgdataaxes"]], 12)[0]
+                    if 4 <= n_iv <= 200000 and len(leaf_map[y_key]) == (n_iv + 1) * 8:
+                        count_hint = n_iv + 1
+                    elif 4 <= n_iv <= 200000 and len(leaf_map[y_key]) == n_iv * 8:
+                        count_hint = n_iv
+
+                y_arr, enc = _decode_ole_numeric_stream(leaf_map[y_key], count_hint)
                 if y_arr is None or y_arr.size < 4:
                     continue
 
@@ -639,21 +792,38 @@ def parse_vgd_vgp(raw_bytes, filename="spectrum.vgd", selected_stream=None):
                     x_arr, _ = _decode_ole_numeric_stream(leaf_map[x_key], y_arr.size)
                     if x_arr is None or x_arr.size != y_arr.size:
                         x_arr = _build_x_from_meta(gmeta, y_arr.size)
+                elif "vgspaceaxes" in by_lower:
+                    x0_ke, dx_ke = _parse_vg_space_axes(leaf_map[by_lower["vgspaceaxes"]])
+                    if x0_ke is not None and dx_ke is not None:
+                        x_arr = x0_ke + dx_ke * np.arange(y_arr.size, dtype=float)
+                        gmeta["x_type"] = "KE"
+                    else:
+                        x_arr = _build_x_from_meta(gmeta, y_arr.size)
                 else:
                     x_arr = _build_x_from_meta(gmeta, y_arr.size)
 
-                bname = gmeta["name"] or parent or Path(filename).stem
+                bname = gprops.get("Title") or gmeta["name"] or parent or Path(filename).stem
+                if parent and parent != "/" and bname == gprops.get("Title"):
+                    bname = f"{parent}"
+                sample_name = gprops.get("Parent Experiment Object Name") or Path(filename).stem
                 blocks.append(
                     _normalize_block(
-                        name=bname,
+                        name=str(bname).strip(),
                         x_vals=x_arr,
                         y_vals=y_arr,
                         x_type=gmeta["x_type"],
                         hv=gmeta["hv"],
                         pass_energy=gmeta["pass_energy"],
+                        dwell_time=gmeta.get("dwell_time"),
                         sweeps=gmeta["sweeps"],
                         source_format=Path(filename).suffix.lstrip(".").lower() or "vgd",
-                        metadata={"ole_group": parent or "/", "y_stream": y_key, "encoding": enc},
+                        metadata={
+                            "ole_group": parent or "/",
+                            "y_stream": y_key,
+                            "encoding": enc,
+                            "sample": str(sample_name),
+                            "instrument": str(gprops.get("Instrument") or ""),
+                        },
                     )
                 )
 

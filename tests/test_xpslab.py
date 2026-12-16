@@ -187,6 +187,40 @@ class XPSLabTests(unittest.TestCase):
         self.assertEqual(len(vgd["blocks"][0]["y"]), 512)
         self.assertAlmostEqual(vgd["blocks"][0]["hv"], 1486.6, places=2)
 
+        # 1b. Binary Thermo Avantage .vgd layout (VGData + VGSpaceAxes, skipping \x05 OLE metadata)
+        vg_space = bytearray(51)
+        struct.pack_into("<dd", vg_space, 30, 986.6, 0.1)  # KE start 986.6 -> BE 500.0, step +0.1
+        vg_space_pad = bytes(vg_space) + b"\x00" * (4096 - len(vg_space))
+        ke_vg = 986.6 + 0.1 * np.arange(521)
+        be_vg = 1486.6 - ke_vg
+        y_vg = (1200.0 + 30000.0 * np.exp(-0.5 * ((be_vg - 458.2) / 0.6) ** 2)).astype("<f8")
+        doc_sum = (b"\xfe\xff" + b"\x01\x00\x00\x00" * 32).ljust(4096, b"\x00")
+        vg_vgd = parse_xps_file(
+            _make_minimal_ole2_vgd([
+                ("\x05DocumentSummaryInformation", doc_sum[:4096]),
+                ("VGSpaceAxes", vg_space_pad),
+                ("VGData", y_vg.tobytes()),
+            ]),
+            "Ti2p Scan.VGD",
+        )
+        self.assertEqual(len(vg_vgd["blocks"]), 1)
+        vb = vg_vgd["blocks"][0]
+        self.assertEqual(len(vb["y"]), 521)
+        self.assertAlmostEqual(vb["x_be"][int(np.argmax(vb["y"]))], 458.2, places=1)
+        vb_rt = parse_xps_file(export_vamas(vg_vgd["blocks"]), "Ti2p.vms")["blocks"][0]
+        self.assertAlmostEqual(vb_rt["x_be"][int(np.argmax(vb_rt["y"]))], 458.2, places=1)
+
+        ti_vgd = Path("/home/samim97/Downloads/Ti2p Scan.VGD")
+        if ti_vgd.exists():
+            real_vgd = parse_xps_file(ti_vgd.read_bytes(), ti_vgd.name)
+            self.assertEqual(len(real_vgd["blocks"]), 1)
+            rb = real_vgd["blocks"][0]
+            self.assertEqual(len(rb["x_be"]), 521)
+            self.assertAlmostEqual(rb["hv"], 1486.68, places=2)
+            self.assertAlmostEqual(rb["x_be"][int(np.argmax(rb["y"]))], 458.20, places=2)
+            real_vms = parse_xps_file(export_vamas(real_vgd["blocks"]), "Ti2p Scan.vms")["blocks"][0]
+            self.assertAlmostEqual(real_vms["x_be"][int(np.argmax(real_vms["y"]))], 458.20, places=2)
+
         # 2. .avg
         avg_txt = b"$TITLE=C 1s\n$XSTART=292.0\n$XSTEP=-0.1\n$PASS=20\n$DATA\n100 120 350 900 400 110\n"
         avg = parse_xps_file(avg_txt, "c1s.avg")
