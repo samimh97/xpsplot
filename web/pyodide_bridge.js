@@ -1,4 +1,4 @@
-/* XPSLab Browser Pyodide Bridge — Enables serverless GitHub Pages execution using WebAssembly Python (numpy, scipy, olefile) */
+/* XPS Plot Browser Pyodide Bridge — Enables serverless GitHub Pages execution using WebAssembly Python (numpy, scipy, olefile) */
 (function () {
   'use strict';
 
@@ -35,7 +35,7 @@
         console.warn('olefile install skipped:', e);
       }
 
-      if (onStatus) onStatus('Mounting XPSLab database & analysis modules…');
+      if (onStatus) onStatus('Mounting XPS Plot database & analysis modules…');
       const files = [
         'data/elements.json',
         'data/compounds.json',

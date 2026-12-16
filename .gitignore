@@ -4,4 +4,6 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 *.xpslab.json
+*.xpsplot.json
 xpslab-export.vms
+xpsplot-export.vms

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""XPSLab — Linux XPS analysis workstation server & CLI launcher."""
+"""XPS Plot — XPS analysis workstation server & CLI launcher."""
 
 import argparse
 import base64
@@ -360,7 +360,7 @@ class XPSLabHandler(SimpleHTTPRequestHandler):
 
             if parsed.path == "/api/export/vms":
                 vms_bytes = export_vamas(body["blocks"])
-                return self._send_bytes(vms_bytes, "text/plain; charset=latin1", filename="xpslab-export.vms")
+                return self._send_bytes(vms_bytes, "text/plain; charset=latin1", filename="xpsplot-export.vms")
 
             return self._send_json({"error": f"Unknown endpoint: {parsed.path}"}, status=HTTPStatus.NOT_FOUND)
         except Exception as exc:
@@ -383,7 +383,7 @@ def main():
     default_host = os.environ.get("XPSLAB_HOST") or ("0.0.0.0" if env_port else "127.0.0.1")
     default_port = int(env_port) if env_port else 8740
 
-    parser = argparse.ArgumentParser(description="XPSLab — Linux & Web XPS analysis workstation")
+    parser = argparse.ArgumentParser(description="XPS Plot — XPS analysis workstation")
     parser.add_argument("file", nargs="?", help="Optional XPS file (.vms, .vgd, .vgp, .txt, .xy, ...) to open on start")
     parser.add_argument("--host", default=default_host, help="Bind host (default 127.0.0.1, or 0.0.0.0 if PORT is set)")
     parser.add_argument("--port", type=int, default=default_port, help="HTTP port (default $PORT or 8740)")
@@ -397,7 +397,7 @@ def main():
     server = ThreadingHTTPServer((args.host, port), XPSLabHandler)
     display_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
     url = f"http://{display_host}:{port}"
-    print(f"XPSLab running at http://{args.host}:{port} (Ctrl+C to stop)", flush=True)
+    print(f"XPS Plot running at http://{args.host}:{port} (Ctrl+C to stop)", flush=True)
 
     if not args.no_browser and not env_port:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
@@ -405,7 +405,7 @@ def main():
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nStopping XPSLab.")
+        print("\nStopping XPS Plot.")
         server.shutdown()
 
 

@@ -356,18 +356,18 @@ def parse_vamas(raw_bytes, filename="spectrum.vms"):
 
 
 def export_vamas(blocks):
-    """Export XPSLab blocks as a valid ISO-14976 VAMAS (.vms) text file (compatible with CasaXPS)."""
+    """Export XPS Plot blocks as a valid ISO-14976 VAMAS (.vms) text file (compatible with CasaXPS)."""
     if not blocks:
         raise ValueError("No spectrum blocks to export")
 
     out = [
         "VAMAS Surface Chemical Analysis Standard Data Transfer Format 1988 May 4",
-        "XPSLab",
-        "XPSLab Workstation",
+        "XPS Plot",
+        "XPS Plot Workstation",
         "User",
-        "XPSLab Export",
+        "XPS Plot Export",
         "1",
-        "Casa Info Follows XPSLab Export",
+        "Casa Info Follows XPS Plot Export",
         "NORM",
         "IRREGULAR",
         str(len(blocks)),
@@ -907,13 +907,13 @@ def parse_xps_file(raw_bytes, filename, selected_stream=None):
     if ext == ".json":
         obj = json.loads(raw_bytes.decode("utf-8"))
         if isinstance(obj, dict) and "blocks" in obj:
-            return {"format": "xpslab.json", "blocks": obj["blocks"]}
-        raise ValueError("JSON file is not an XPSLab project")
+            return {"format": "xpsplot.json", "blocks": obj["blocks"]}
+        raise ValueError("JSON file is not an XPS Plot project")
 
     if ext == ".vms" or raw_bytes.lstrip().startswith(b"VAMAS"):
         return parse_vamas(raw_bytes, filename)
 
-    if ext in (".vgd", ".vgp") or olefile.isOleFile(io.BytesIO(raw_bytes)):
+    if ext in (".vgd", ".vgp") or (olefile is not None and olefile.isOleFile(io.BytesIO(raw_bytes))):
         return parse_vgd_vgp(raw_bytes, filename, selected_stream=selected_stream)
 
     if ext == ".avg" or b"$DATA" in raw_bytes[:4096]:

@@ -1,4 +1,4 @@
-/* XPSLab — High-DPI Canvas XPS Spectrum & Residual Plotter with SVG/PNG Export */
+/* XPS Plot — High-DPI Canvas XPS Spectrum & Residual Plotter with SVG/PNG Export */
 (function () {
   'use strict';
 

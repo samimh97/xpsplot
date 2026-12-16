@@ -1,4 +1,4 @@
-/* XPSLab — Application State, API Wiring & CasaXPS-style Inspector */
+/* XPS Plot — Application State, API Wiring & CasaXPS-style Inspector */
 (function () {
   'use strict';
 
@@ -772,7 +772,7 @@
     });
 
     $('#btnOpenPath').addEventListener('click', async () => {
-      const p = prompt('Enter full Linux path to .vgd, .vgp, .vms, .avg, .spe, .txt, or .xy file:');
+      const p = prompt('Enter full file path to .vgd, .vgp, .vms, .avg, .spe, .txt, or .xy file:');
       if (!p) return;
       try { await loadImported(await api('/api/import', { path: p.trim() })); }
       catch (err) { toast(err.message, true); }
@@ -1030,7 +1030,7 @@
       if (!state.lastQuant || !state.lastQuant.length) return toast('No quantification rows', true);
       const rows = ['Name,BE,Area,RSF,EAL,CorrectedArea,AtomicPct,WeightPct'];
       state.lastQuant.forEach((r) => rows.push(`"${r.name}",${r.pos},${r.area},${r.rsf},${r.eal},${r.corrected_area},${r.at_pct},${r.wt_pct}`));
-      downloadText('xpslab-quantification.csv', rows.join('\n'), 'text/csv');
+      downloadText('xpsplot-quantification.csv', rows.join('\n'), 'text/csv');
     });
 
     // Processing & PCA
@@ -1138,7 +1138,7 @@
 
     // Exports & Project Save
     $('#btnSaveProj').addEventListener('click', () => {
-      downloadText('project.xpslab.json', JSON.stringify({ blocks: state.blocks }, null, 2), 'application/json');
+      downloadText('project.xpsplot.json', JSON.stringify({ blocks: state.blocks }, null, 2), 'application/json');
     });
     $('#btnExportVms').addEventListener('click', async () => {
       if (!state.blocks.length) return toast('No blocks to export', true);
@@ -1146,7 +1146,7 @@
         const blob = await api('/api/export/vms', { blocks: state.blocks });
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
-        a.download = 'xpslab-export.vms';
+        a.download = 'xpsplot-export.vms';
         a.click();
       } catch (err) { toast(err.message, true); }
     });
@@ -1272,7 +1272,7 @@
         });
       });
       const blk = activeBlock();
-      const stem = (blk ? blk.name : 'xpslab').replace(/[^A-Za-z0-9_-]+/g, '_');
+      const stem = (blk ? blk.name : 'xpsplot').replace(/[^A-Za-z0-9_-]+/g, '_');
       downloadText(`${stem}_parameters.csv`, rows.join('\n'), 'text/csv');
       toast(`Exported ${rows.length - 1} parameter row(s)`);
     });
@@ -1283,7 +1283,7 @@
         renderPlot();
       }
       const svg = plotter.exportSVG();
-      if (svg) downloadText('xpslab-spectrum.svg', svg, 'image/svg+xml');
+      if (svg) downloadText('xpsplot-spectrum.svg', svg, 'image/svg+xml');
     });
     $('#btnExportPng').addEventListener('click', async () => {
       const blk = activeBlock();
@@ -1294,7 +1294,7 @@
       const url = plotter.exportPNG();
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'xpslab-spectrum.png';
+      a.download = 'xpsplot-spectrum.png';
       a.click();
     });
   }
