@@ -1377,6 +1377,7 @@
           if (probe.ok && ct.includes('application/json')) h = await probe.json();
         } catch (_) {}
       }
+      if (h && h.local_paths === false && $('#btnOpenPath')) $('#btnOpenPath').hidden = true;   // server refuses path imports (public host)
       if (!h && window.XPSPyodideBridge) {
         usePyodide = true;
         if ($('#btnOpenPath')) $('#btnOpenPath').hidden = true;

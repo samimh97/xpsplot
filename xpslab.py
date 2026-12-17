@@ -11,7 +11,7 @@ from pathlib import Path
 import socket
 import sys
 import threading
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 import webbrowser
 
 import numpy as np
@@ -37,6 +37,16 @@ from backend.xps_engine import (
     process_spectrum,
     quantify,
 )
+
+
+# Opening a file by its path on the machine that runs the server is a desktop convenience. It is only
+# enabled when the server listens on the loopback interface (never on a public host), only for XPS data
+# extensions, and only for requests whose Host header is a loopback name (blocks DNS-rebinding pages).
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+LOCAL_PATH_EXTENSIONS = {
+    ".vms", ".vgd", ".vgp", ".avg", ".spe",
+    ".txt", ".xy", ".csv", ".tsv", ".dat", ".asc", ".kal", ".pxt", ".json",
+}
 
 
 def _make_c1s_block(rng, charge_shift=0.80, sample_name="Sample"):
@@ -140,10 +150,10 @@ def _generate_demo(name):
         }
 
     if name == "mo_oxide":
-        casa_mo = Path(
-            "/home/samim97/Downloads/Casa2323PR1-0-20261216T194621Z-1-001/Casa2323PR1-0/CasaXPS.LBD/Lineshapes/Mo3d-Lineshapes.vms"
-        )
-        if casa_mo.exists():
+        # Optional: point XPSLAB_MO3D_VMS at a real Mo 3d VAMAS file to use it instead of the synthetic spectrum.
+        casa_env = os.environ.get("XPSLAB_MO3D_VMS", "").strip()
+        casa_mo = Path(casa_env).expanduser() if casa_env else None
+        if casa_mo is not None and casa_mo.is_file():
             return parse_xps_file(casa_mo.read_bytes(), casa_mo.name)
         x = np.linspace(240.0, 224.0, 321)
         y = 800.0 + 14000.0 * evaluate_lineshape(x, 232.6, 1.0, "GL(30)") + 9333.0 * evaluate_lineshape(x, 235.73, 1.0, "GL(30)")
@@ -214,6 +224,27 @@ def _generate_demo(name):
 
 class XPSLabHandler(SimpleHTTPRequestHandler):
     initial_file = None
+    allow_local_paths = False  # set by main() only for a loopback-only server
+
+    def _host_is_loopback(self):
+        host = (self.headers.get("Host") or "").strip()
+        try:
+            name = urlsplit("//" + host).hostname
+        except ValueError:
+            return False
+        return (name or "").lower() in LOOPBACK_HOSTS
+
+    def _resolve_local_path(self, raw_path):
+        if not self.allow_local_paths:
+            raise PermissionError("Opening files by server path is disabled on this host. Use Open Files or drag and drop instead.")
+        if not self._host_is_loopback():
+            raise PermissionError("Opening files by path is only allowed from http://localhost or http://127.0.0.1.")
+        p = Path(raw_path).expanduser().resolve()
+        if str(p) != self.initial_file and p.suffix.lower() not in LOCAL_PATH_EXTENSIONS:
+            raise PermissionError("Only XPS data files can be opened by path (" + ", ".join(sorted(LOCAL_PATH_EXTENSIONS)) + ").")
+        if not p.is_file():
+            raise ValueError(f"File not found: {p}")
+        return p
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(WEB_DIR), **kwargs)
@@ -254,7 +285,11 @@ class XPSLabHandler(SimpleHTTPRequestHandler):
 
         try:
             if parsed.path == "/api/health":
-                return self._send_json({"ok": True, "initial_file": self.initial_file})
+                return self._send_json({
+                    "ok": True,
+                    "initial_file": self.initial_file if self.allow_local_paths else None,
+                    "local_paths": bool(self.allow_local_paths),
+                })
 
             if parsed.path == "/api/database":
                 q = qs.get("q", [""])[0]
@@ -296,9 +331,7 @@ class XPSLabHandler(SimpleHTTPRequestHandler):
 
             if parsed.path == "/api/import":
                 if "path" in body and body["path"]:
-                    p = Path(body["path"]).expanduser().resolve()
-                    if not p.is_file():
-                        raise ValueError(f"File not found: {p}")
+                    p = self._resolve_local_path(body["path"])
                     raw = p.read_bytes()
                     fname = p.name
                 elif "data_b64" in body and "filename" in body:
@@ -373,6 +406,8 @@ class XPSLabHandler(SimpleHTTPRequestHandler):
                 return self._send_json(res)
 
             return self._send_json({"error": f"Unknown endpoint: {parsed.path}"}, status=HTTPStatus.NOT_FOUND)
+        except PermissionError as exc:
+            return self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
         except Exception as exc:
             return self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
 
@@ -446,8 +481,13 @@ def main():
         _run_cli_batch(args.batch, output_path=args.output, separate=args.separate)
         return
 
+    local_only = args.host in LOOPBACK_HOSTS and not env_port
+    XPSLabHandler.allow_local_paths = local_only
     if args.file:
-        XPSLabHandler.initial_file = str(Path(args.file).expanduser().resolve())
+        if local_only:
+            XPSLabHandler.initial_file = str(Path(args.file).expanduser().resolve())
+        else:
+            print("Note: opening a file by path is disabled when the server is not loopback-only; use Open Files in the browser.", file=sys.stderr)
 
     port = args.port if env_port else find_free_port(args.port, host=args.host)
     server = ThreadingHTTPServer((args.host, port), XPSLabHandler)

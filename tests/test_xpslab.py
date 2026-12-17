@@ -1,9 +1,11 @@
 """Automated tests for XPSLab parsers, fitting engine, quantification, DB, and HTTP server."""
 
+import http.client
 import json
 from pathlib import Path
 import struct
 import sys
+import tempfile
 import threading
 import unittest
 from urllib.request import Request, urlopen
@@ -378,6 +380,117 @@ class XPSLabTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class LocalPathImportTests(unittest.TestCase):
+    """/api/import {"path": ...} must only work on a loopback-only server, for XPS extensions, with a loopback Host header."""
+
+    @staticmethod
+    def _serve(handler):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    @staticmethod
+    def _post(port, body, host=None, route="/api/import"):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        headers = {"Content-Type": "application/json"}
+        if host is not None:
+            headers["Host"] = host
+        conn.request("POST", route, json.dumps(body), headers)
+        resp = conn.getresponse()
+        data = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        return resp.status, data
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.spectrum = base / "spec.txt"
+        self.spectrum.write_text("".join(f"{540 - i * 0.5}\t{100 + i}\n" for i in range(20)))
+        self.secret = base / "secret.pem"
+        self.secret.write_text("".join(f"{i}\t{i * 2}\n" for i in range(20)))  # parses as numbers, wrong extension
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_disabled_by_default_and_health_reports_it(self):
+        srv = self._serve(XPSLabHandler)
+        try:
+            port = srv.server_address[1]
+            status, data = self._post(port, {"path": str(self.spectrum)})
+            self.assertEqual(status, 403)
+            self.assertIn("disabled", data["error"])
+            # no information leak about whether a file exists
+            status, data = self._post(port, {"path": "/etc/definitely-missing.txt"})
+            self.assertEqual(status, 403)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("GET", "/api/health")
+            health = json.loads(conn.getresponse().read().decode("utf-8"))
+            conn.close()
+            self.assertIs(health["local_paths"], False)
+            self.assertIsNone(health["initial_file"])
+            # uploads still work on a public host
+            import base64
+            status, data = self._post(port, {"filename": "spec.txt", "data_b64": base64.b64encode(self.spectrum.read_bytes()).decode()})
+            self.assertEqual(status, 200)
+            self.assertGreaterEqual(len(data["blocks"]), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_loopback_server_allows_only_xps_files_and_loopback_host(self):
+        class LocalHandler(XPSLabHandler):
+            allow_local_paths = True
+
+        srv = self._serve(LocalHandler)
+        try:
+            port = srv.server_address[1]
+            status, data = self._post(port, {"path": str(self.spectrum)})
+            self.assertEqual(status, 200)
+            self.assertGreaterEqual(len(data["blocks"]), 1)
+            # wrong extension (even if it would parse) and files outside the XPS formats are refused
+            status, data = self._post(port, {"path": str(self.secret)})
+            self.assertEqual(status, 403)
+            self.assertIn("XPS data files", data["error"])
+            status, _ = self._post(port, {"path": "/etc/passwd"})
+            self.assertEqual(status, 403)
+            # missing XPS file -> normal 400
+            status, data = self._post(port, {"path": str(self.spectrum.with_name("nope.txt"))})
+            self.assertEqual(status, 400)
+            self.assertIn("File not found", data["error"])
+            # DNS-rebinding style request: a foreign Host header is refused
+            status, data = self._post(port, {"path": str(self.spectrum)}, host="evil.example.com:8740")
+            self.assertEqual(status, 403)
+            self.assertIn("localhost", data["error"])
+            status, _ = self._post(port, {"path": str(self.spectrum)}, host=f"localhost:{port}")
+            self.assertEqual(status, 200)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_initial_file_is_allowed_regardless_of_extension(self):
+        noext = Path(self.tmp.name) / "run001"
+        noext.write_text(self.spectrum.read_text())
+
+        class LocalHandler(XPSLabHandler):
+            allow_local_paths = True
+            initial_file = str(noext.resolve())
+
+        srv = self._serve(LocalHandler)
+        try:
+            port = srv.server_address[1]
+            status, _ = self._post(port, {"path": str(noext)})
+            self.assertEqual(status, 200)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_mo_demo_has_no_machine_specific_path(self):
+        src = (ROOT / "xpslab.py").read_text()
+        self.assertNotIn("/home/", src)
+        demo = __import__("xpslab")._generate_demo("mo_oxide")
+        self.assertEqual(demo["blocks"][0]["element"], "Mo")
 
 
 if __name__ == "__main__":

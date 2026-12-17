@@ -3,15 +3,21 @@
 A CasaXPS-inspired X-ray Photoelectron Spectroscopy (XPS) analysis application with full Light/Dark themes, interactive peak handles, C 1s charge calibration, multi-format import/export, and a curated oxide/compound chemical-state database.
 
 ## Run Locally
-```bash
-xpslab                     # launches the local server and opens your browser
-xpslab path/to/file.vms    # opens a file directly on startup
-```
-Or directly from the project folder:
+From the project folder:
 ```bash
 pip install -r requirements.txt
-python3 xpslab.py
+python3 xpslab.py                    # starts the local server and opens your browser
+python3 xpslab.py path/to/file.vms   # opens a file directly on startup
 ```
+Optional: install an `xpslab` command (a symlink to this checkout, default `~/.local/bin`):
+```bash
+scripts/install-launcher.sh          # or: scripts/install-launcher.sh /some/other/bin
+xpslab                               # then run from anywhere
+xpslab path/to/file.vms
+```
+**Open by path** (the *Open Path* button, and `xpslab file.vms`) only works when the server listens on `127.0.0.1`/`localhost`.
+It is disabled on public hosts (Render, Hugging Face, `--host 0.0.0.0`) and only reads XPS data extensions; use *Open Files* or drag-and-drop there.
+Set `XPSLAB_MO3D_VMS=/path/to/Mo3d.vms` to use a real Mo 3d file for the `mo_oxide` demo (otherwise a synthetic spectrum is used).
 
 ## Deploy Online (Free from GitHub)
 XPS Plot supports **zero-backend GitHub Pages** (in-browser WebAssembly Python via Pyodide) as well as native Python/Docker cloud hosts:
