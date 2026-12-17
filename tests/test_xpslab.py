@@ -13,7 +13,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from backend.parsers import export_vamas, parse_xps_file
+from backend.parsers import batch_convert_to_vamas, export_vamas, parse_xps_file
 from backend.xps_db import lookup_rsf, query_database
 from backend.xps_engine import (
     compute_background,
@@ -221,10 +221,44 @@ class XPSLabTests(unittest.TestCase):
             real_vms = parse_xps_file(export_vamas(real_vgd["blocks"]), "Ti2p Scan.vms")["blocks"][0]
             self.assertAlmostEqual(real_vms["x_be"][int(np.argmax(real_vms["y"]))], 458.20, places=2)
 
-        # 2. .avg
+        # 2. .avg (simple + Thermo DataSpace_BatchDump $FORMAT=4)
         avg_txt = b"$TITLE=C 1s\n$XSTART=292.0\n$XSTEP=-0.1\n$PASS=20\n$DATA\n100 120 350 900 400 110\n"
         avg = parse_xps_file(avg_txt, "c1s.avg")
         self.assertEqual(len(avg["blocks"][0]["y"]), 6)
+
+        fmt4_avg = (
+            b"$FORMAT=4\n$PROPERTIES=STD\n"
+            b"DS_EXT_SUPROPID_TITLE : VT_BSTR = 'O1s Scan'\n"
+            b"DS_SOPROPID_ENERGY : VT_R4 = 1486.680000\n"
+            b"DS_ANPROPID_PASS : VT_R4 = 50.0\n"
+            b"$SPACEAXES=1\n"
+            b"0= 943.680000, 0.500000, 6, ENERGY, LINEAR, 'E', 'eV', 'Energy'\n"
+            b"$DATA=*\n"
+            b"LIST@ 0= 100.0, 250.0, 1200.0, 4500.0\n"
+            b"LIST@ 4= 900.0, 120.0\n"
+        )
+        avg4 = parse_xps_file(fmt4_avg, "O1s_0.avg")
+        self.assertEqual(len(avg4["blocks"][0]["y"]), 6)
+        self.assertAlmostEqual(avg4["blocks"][0]["hv"], 1486.68, places=2)
+        self.assertAlmostEqual(avg4["blocks"][0]["pass_energy"], 50.0, places=2)
+
+        ti_avg = Path("/home/samim97/Downloads/Ti2p Scan_0.avg")
+        if ti_avg.exists():
+            real_avg = parse_xps_file(ti_avg.read_bytes(), ti_avg.name)
+            self.assertEqual(len(real_avg["blocks"][0]["x_be"]), 521)
+            self.assertAlmostEqual(real_avg["blocks"][0]["x_be"][int(np.argmax(real_avg["blocks"][0]["y"]))], 458.20, places=2)
+
+        # 2b. Batch conversion (DataSpace_BatchDump workflow -> combined .vms & separate .zip)
+        batch_res = batch_convert_to_vamas([("c1s.avg", avg_txt), ("O1s_0.avg", fmt4_avg)], combine=True)
+        self.assertEqual(batch_res["files_converted"], 2)
+        self.assertEqual(len(batch_res["blocks"]), 2)
+        batch_vms = parse_xps_file(batch_res["content_bytes"], "batch-converted.vms")
+        self.assertEqual(len(batch_vms["blocks"]), 2)
+
+        batch_zip = batch_convert_to_vamas([("c1s.avg", avg_txt), ("O1s_0.avg", fmt4_avg)], combine=False)
+        import io, zipfile
+        with zipfile.ZipFile(io.BytesIO(batch_zip["content_bytes"]), "r") as zf:
+            self.assertEqual(sorted(zf.namelist()), ["O1s_0.vms", "c1s.vms"])
 
         # 3. .spe
         hdr = b"SOFH\nXRaySource: Al 1486.6\nSpectralRegDef: 1 1 O1s 10 -0.1 536.0\nEOFH\n"

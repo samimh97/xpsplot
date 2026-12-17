@@ -21,7 +21,8 @@
   </div>
   <div class="tb-group">
     <button id="btnSaveProj" title="Save XPS Plot project (.xpsplot.json)">Save Project</button>
-    <button id="btnExportVms" title="Export all blocks as VAMAS (.vms)">Export .vms</button>
+    <button id="btnExportVms" title="Export loaded blocks as VAMAS (.vms)">Export .vms</button>
+    <button id="btnBatchVms" title="DataSpace_BatchDump style: batch convert .avg / .vgd files or a folder to .vms">Batch → .vms</button>
     <button id="btnExportCsv" title="Export active spectrum + background + fit + components as CSV">Export CSV</button>
     <button id="btnExportParams" title="Export all component & region fit parameters as CSV">Export Params</button>
     <button id="btnExportSvg" title="Export spectrum plot as SVG">SVG</button>
@@ -194,6 +195,35 @@
     <div class="drop-hint" id="dropHint">Drop .vgd, .vgp, .vms, .avg, .spe, .txt, .xy files anywhere</div>
   </aside>
 </main>
+
+<dialog id="batchDialog" class="batch-dialog">
+  <form method="dialog" class="bd-box">
+    <div class="bd-hdr">
+      <b>Batch Convert to VAMAS (.vms)</b>
+      <button type="button" id="btnBatchClose" class="mini">✕</button>
+    </div>
+    <p class="muted" style="margin:0">Convert multiple <code>.avg</code>, <code>.vgd</code>, <code>.vgp</code>, <code>.spe</code>, <code>.txt</code>, or <code>.xy</code> files (or an entire scan folder) to CasaXPS-compatible <code>.vms</code>.</p>
+    <div class="form-row">
+      <button type="button" id="btnBatchPickFiles" class="primary">Choose Files…</button>
+      <button type="button" id="btnBatchPickDir">Choose Folder…</button>
+      <span id="batchCount" class="mono muted">0 files selected</span>
+    </div>
+    <div class="form-row">
+      <label class="chk"><input type="radio" name="batchMode" value="combine" checked> Combined multi-block <code>.vms</code> (CasaXPS DumpBatch)</label>
+      <label class="chk"><input type="radio" name="batchMode" value="separate"> Separate <code>.vms</code> per file (<code>.zip</code>)</label>
+    </div>
+    <div class="form-row">
+      <label class="chk"><input type="checkbox" id="chkBatchLoad" checked> Also load converted spectra into workspace</label>
+    </div>
+    <div id="batchStatus" class="muted"></div>
+    <div class="bd-actions">
+      <button type="button" id="btnBatchCancel">Cancel</button>
+      <button type="button" id="btnBatchRun" class="accent">Convert &amp; Download</button>
+    </div>
+  </form>
+  <input type="file" id="batchFilesInput" multiple accept=".avg,.vgd,.vgp,.vms,.spe,.txt,.xy,.csv,.tsv,.dat,.asc,.kal,.pxt" hidden>
+  <input type="file" id="batchDirInput" webkitdirectory directory multiple hidden>
+</dialog>
 
 <div id="toast" class="toast" hidden></div>
 

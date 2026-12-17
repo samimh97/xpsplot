@@ -21,7 +21,13 @@ WEB_DIR = ROOT / "web"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend.parsers import export_vamas, parse_xps_file
+from backend.parsers import (
+    BATCH_XPS_EXTENSIONS,
+    batch_convert_b64_payload,
+    batch_convert_to_vamas,
+    export_vamas,
+    parse_xps_file,
+)
 from backend.xps_db import lookup_rsf, query_database
 from backend.xps_engine import (
     compute_background,
@@ -362,6 +368,10 @@ class XPSLabHandler(SimpleHTTPRequestHandler):
                 vms_bytes = export_vamas(body["blocks"])
                 return self._send_bytes(vms_bytes, "text/plain; charset=latin1", filename="xpsplot-export.vms")
 
+            if parsed.path == "/api/batch/vms":
+                res = batch_convert_b64_payload(body.get("files"), combine=bool(body.get("combine", True)))
+                return self._send_json(res)
+
             return self._send_json({"error": f"Unknown endpoint: {parsed.path}"}, status=HTTPStatus.NOT_FOUND)
         except Exception as exc:
             return self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
@@ -378,6 +388,45 @@ def find_free_port(preferred=8740, host="127.0.0.1"):
     return preferred
 
 
+def _run_cli_batch(inputs, output_path=None, separate=False):
+    """Collect .avg/.vgd/.spe/.xy files/folders and batch-convert to VAMAS (.vms)."""
+    files = []
+    for raw_arg in inputs:
+        p = Path(raw_arg).expanduser().resolve()
+        if p.is_dir():
+            for f in sorted(p.rglob("*")):
+                if f.is_file() and f.suffix.lower() in BATCH_XPS_EXTENSIONS:
+                    files.append((str(f.relative_to(p)), f.read_bytes()))
+        elif p.is_file():
+            files.append((p.name, p.read_bytes()))
+    if not files:
+        raise SystemExit("No supported XPS files (.avg, .vgd, .vgp, .spe, .txt, .xy) found for --batch")
+
+    if separate:
+        out_dir = Path(output_path or "vms_converted").expanduser().resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        converted = 0
+        for rel_name, raw_bytes in files:
+            try:
+                parsed = parse_xps_file(raw_bytes, rel_name)
+                if not parsed.get("blocks"):
+                    continue
+                target = out_dir / (Path(rel_name).stem + ".vms")
+                target.write_bytes(export_vamas(parsed["blocks"]))
+                converted += 1
+            except Exception as exc:
+                print(f"Skipped {rel_name}: {exc}", file=sys.stderr)
+        print(f"Converted {converted} file(s) to separate .vms files in {out_dir}")
+        return
+
+    res = batch_convert_to_vamas(files, combine=True)
+    out_file = Path(output_path or "batch-converted.vms").expanduser().resolve()
+    out_file.write_bytes(res["content_bytes"])
+    print(f"Converted {res['files_converted']} file(s) ({len(res['blocks'])} blocks) -> {out_file}")
+    for err in res["errors"]:
+        print(f"Skipped {err['file']}: {err['error']}", file=sys.stderr)
+
+
 def main():
     env_port = os.environ.get("PORT")
     default_host = os.environ.get("XPSLAB_HOST") or ("0.0.0.0" if env_port else "127.0.0.1")
@@ -385,10 +434,17 @@ def main():
 
     parser = argparse.ArgumentParser(description="XPS Plot — XPS analysis workstation")
     parser.add_argument("file", nargs="?", help="Optional XPS file (.vms, .vgd, .vgp, .txt, .xy, ...) to open on start")
+    parser.add_argument("--batch", nargs="+", metavar="PATH", help="Batch convert files/folders (.avg, .vgd, ...) to .vms")
+    parser.add_argument("-o", "--output", help="Output .vms file (or folder with --separate) for --batch")
+    parser.add_argument("--separate", action="store_true", help="Write one .vms per input file instead of combining")
     parser.add_argument("--host", default=default_host, help="Bind host (default 127.0.0.1, or 0.0.0.0 if PORT is set)")
     parser.add_argument("--port", type=int, default=default_port, help="HTTP port (default $PORT or 8740)")
     parser.add_argument("--no-browser", action="store_true", help="Do not open a web browser automatically")
     args = parser.parse_args()
+
+    if args.batch:
+        _run_cli_batch(args.batch, output_path=args.output, separate=args.separate)
+        return
 
     if args.file:
         XPSLabHandler.initial_file = str(Path(args.file).expanduser().resolve())

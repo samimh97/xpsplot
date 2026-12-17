@@ -584,22 +584,22 @@
   }
 
   /* ---------- Importing & Exporting ---------- */
-  async function loadImported(res) {
+  async function loadImported(res, skipPost) {
     if (!res.blocks || !res.blocks.length) return toast('No blocks found in file', true);
     const startIdx = state.blocks.length;
     res.blocks.forEach((b, k) => {
       b.raw_y = b.y.slice();
       b.raw_x_be = b.x_be.slice();
       b.regions = b.regions || [];
-      b.components = (b.components || []).map((c, j) => Object.assign({ id: `c${compCounter++}`, fwhm: 1.2, area: 1000, pos: 285, lineshape: 'GL(30)', constraints: {} }, c));
+      b.components = (b.components || []).map((c) => Object.assign({ id: `c${compCounter++}`, fwhm: 1.2, area: 1000, pos: 285, lineshape: 'GL(30)', constraints: {} }, c));
       state.blocks.push(b);
       state.checked.add(startIdx + k);
     });
     state.activeIdx = startIdx;
     state.activeRegionIdx = 0;
-    plotter.resetZoom();
+    if (skipPost) return;
 
-    // Precompute any embedded VAMAS regions & components
+    plotter.resetZoom();
     const blk = activeBlock();
     for (let i = 0; i < (blk.regions || []).length; i++) {
       await recomputeRegionBg(blk, i);
@@ -610,14 +610,39 @@
     toast(`Loaded ${res.blocks.length} block(s) (${res.format})`);
   }
 
-  async function importFileObject(file) {
+  async function fileToBase64(file) {
     const buf = await file.arrayBuffer();
     const bytes = new Uint8Array(buf);
-    let bin = '';
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    const data_b64 = btoa(bin);
-    const res = await api('/api/import', { filename: file.name, data_b64 });
-    await loadImported(res);
+    const chunks = [];
+    const step = 0x8000;
+    for (let i = 0; i < bytes.length; i += step) {
+      chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + step)));
+    }
+    return btoa(chunks.join(''));
+  }
+
+  async function importFileList(fileList) {
+    const files = Array.from(fileList || []);
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      try {
+        const data_b64 = await fileToBase64(f);
+        const res = await api('/api/import', { filename: f.name, data_b64 });
+        await loadImported(res, i < files.length - 1);
+      } catch (err) { toast(err.message, true); }
+    }
+  }
+
+  function downloadBytesBase64(filename, b64, mime) {
+    const bin = atob(b64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    const blob = new Blob([arr], { type: mime || 'application/octet-stream' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(a.href);
   }
 
   function downloadText(filename, text, mime) {
@@ -765,9 +790,7 @@
 
     $('#btnOpen').addEventListener('click', () => $('#fileInput').click());
     $('#fileInput').addEventListener('change', async (e) => {
-      for (const f of e.target.files) {
-        try { await importFileObject(f); } catch (err) { toast(err.message, true); }
-      }
+      await importFileList(e.target.files);
       e.target.value = '';
     });
 
@@ -789,9 +812,7 @@
     document.addEventListener('dragover', (e) => e.preventDefault());
     document.addEventListener('drop', async (e) => {
       e.preventDefault();
-      for (const f of e.dataTransfer.files) {
-        try { await importFileObject(f); } catch (err) { toast(err.message, true); }
-      }
+      await importFileList(e.dataTransfer.files);
     });
 
     $('#chkReverseBE').addEventListener('change', (e) => { state.reverseBE = e.target.checked; renderPlot(); });
@@ -1149,6 +1170,51 @@
         a.download = 'xpsplot-export.vms';
         a.click();
       } catch (err) { toast(err.message, true); }
+    });
+
+    // DataSpace_BatchDump style Batch Convert -> .vms
+    let batchQueue = [];
+    const BATCH_EXTS = /\.(avg|vgd|vgp|vms|spe|txt|xy|csv|tsv|dat|asc|kal|pxt)$/i;
+    const setBatchFiles = (fileList) => {
+      batchQueue = Array.from(fileList || []).filter((f) => BATCH_EXTS.test(f.name));
+      batchQueue.sort((a, b) => (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name));
+      $('#batchCount').textContent = `${batchQueue.length} supported file(s) selected`;
+      $('#batchStatus').textContent = batchQueue.length
+        ? batchQueue.slice(0, 4).map((f) => f.webkitRelativePath || f.name).join(', ') + (batchQueue.length > 4 ? ` … (+${batchQueue.length - 4})` : '')
+        : 'No supported .avg / .vgd / .spe / .xy files matched.';
+    };
+    const dlg = $('#batchDialog');
+    $('#btnBatchVms').addEventListener('click', () => {
+      $('#batchStatus').textContent = '';
+      if (dlg.showModal) dlg.showModal();
+    });
+    $('#btnBatchClose').addEventListener('click', () => dlg.close());
+    $('#btnBatchCancel').addEventListener('click', () => dlg.close());
+    $('#btnBatchPickFiles').addEventListener('click', () => $('#batchFilesInput').click());
+    $('#btnBatchPickDir').addEventListener('click', () => $('#batchDirInput').click());
+    $('#batchFilesInput').addEventListener('change', (e) => { setBatchFiles(e.target.files); e.target.value = ''; });
+    $('#batchDirInput').addEventListener('change', (e) => { setBatchFiles(e.target.files); e.target.value = ''; });
+    $('#btnBatchRun').addEventListener('click', async () => {
+      if (!batchQueue.length) return toast('Choose files or a folder first', true);
+      const modeEl = document.querySelector('input[name="batchMode"]:checked');
+      const combine = !modeEl || modeEl.value === 'combine';
+      $('#batchStatus').textContent = `Converting ${batchQueue.length} file(s)…`;
+      try {
+        const filesPayload = await Promise.all(
+          batchQueue.map(async (f) => ({ filename: f.webkitRelativePath || f.name, data_b64: await fileToBase64(f) }))
+        );
+        const res = await api('/api/batch/vms', { files: filesPayload, combine });
+        downloadBytesBase64(res.filename, res.data_b64, res.mime);
+        if ($('#chkBatchLoad').checked && res.blocks && res.blocks.length) {
+          await loadImported({ format: 'batch-vms', blocks: res.blocks });
+        }
+        const errTxt = res.errors && res.errors.length ? ` (${res.errors.length} skipped)` : '';
+        $('#batchStatus').textContent = `Done: ${res.files_converted} file(s), ${res.block_count} spectrum block(s) → ${res.filename}${errTxt}`;
+        toast(`Converted ${res.files_converted} file(s) → ${res.filename}`);
+      } catch (err) {
+        $('#batchStatus').textContent = `Error: ${err.message}`;
+        toast(err.message, true);
+      }
     });
     const csvCell = (v) => {
       if (v === null || v === undefined) return '';

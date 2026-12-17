@@ -4,6 +4,7 @@ import io
 import json
 import re
 import struct
+import zipfile
 from pathlib import Path
 import numpy as np
 try:
@@ -852,48 +853,109 @@ def parse_avg(raw_bytes, filename="spectrum.avg"):
     lines = text.splitlines()
     hv = DEFAULT_HV
     pe = None
+    dwell = None
     sweeps = 1
     x_start, x_step = 0.0, 0.1
     x_type = "BE"
     region_name = Path(filename).stem
+    sample_name = ""
+    instrument = ""
     y_vals = []
-    in_data = False
+    section = ""
+    is_format4 = False
 
     for line in lines:
         s = line.strip()
-        if not s:
+        if not s or s.startswith(";"):
             continue
-        if s.startswith("$DATA"):
-            in_data = True
-            continue
-        if s.startswith("$") and "=" in s:
-            in_data = False
-            k, v = [p.strip() for p in s[1:].split("=", 1)]
-            ku = k.upper()
-            v_clean = v.strip("'\" ")
-            if "XSTART" in ku or ku == "STARTENERGY":
-                x_start = _to_float(v_clean, x_start)
-            elif "XSTEP" in ku or "STEP" in ku:
-                x_step = _to_float(v_clean, x_step)
-            elif "PASS" in ku:
-                pe = _to_float(v_clean, None)
-            elif "SCAN" in ku or "SWEEP" in ku:
-                sweeps = max(1, _to_int(v_clean, 1))
-            elif "SOURCE" in ku or "PHOTON" in ku or "ENERGY" == ku:
+
+        if s.startswith("$"):
+            if s.upper().startswith("$FORMAT"):
+                is_format4 = "=4" in s.replace(" ", "")
+                section = "HDR"
+                continue
+            if s.upper().startswith("$PROPERTIES"):
+                section = "PROPS"
+                continue
+            if s.upper().startswith("$DATAAXES"):
+                section = "DATAAXES"
+                continue
+            if s.upper().startswith("$SPACEAXES"):
+                section = "SPACEAXES"
+                continue
+            if s.upper().startswith("$DATA"):
+                section = "DATA"
+                continue
+            if "=" in s:
+                section = "SIMPLE"
+                k, v = [p.strip() for p in s[1:].split("=", 1)]
+                ku = k.upper()
+                v_clean = v.strip("'\" ")
+                if "XSTART" in ku or ku == "STARTENERGY":
+                    x_start = _to_float(v_clean, x_start)
+                elif "XSTEP" in ku or "STEP" in ku:
+                    x_step = _to_float(v_clean, x_step)
+                elif "PASS" in ku:
+                    pe = _to_float(v_clean, None)
+                elif "SCAN" in ku or "SWEEP" in ku:
+                    sweeps = max(1, _to_int(v_clean, 1))
+                elif "SOURCE" in ku or "PHOTON" in ku or ku == "ENERGY":
+                    val = _to_float(v_clean, None)
+                    if val and val > 100:
+                        hv = val
+                    elif "mg" in v_clean.lower():
+                        hv = 1253.6
+                elif "AXISLABEL" in ku or "XUNIT" in ku or "ENERGYTYPE" in ku:
+                    if "ke" in v_clean.lower() or "kinetic" in v_clean.lower():
+                        x_type = "KE"
+                elif ku in ("TITLE", "NAME", "REGION", "SPACE"):
+                    if v_clean:
+                        region_name = v_clean
+                continue
+
+        if section == "PROPS" and "=" in s:
+            key_part, val_part = s.split("=", 1)
+            prop_key = key_part.split(":", 1)[0].strip().upper()
+            v_clean = val_part.strip().strip("'")
+            if prop_key == "DS_EXT_SUPROPID_TITLE" and v_clean:
+                region_name = v_clean
+            elif prop_key == "DS_EXT_SUPROPID_SUBJECT" and v_clean:
+                sample_name = v_clean
+            elif prop_key == "DS_GEPROPID_INSTRUMENT" and v_clean:
+                instrument = v_clean
+            elif prop_key == "DS_SOPROPID_ENERGY":
                 val = _to_float(v_clean, None)
                 if val and val > 100:
-                    hv = val
-                elif "mg" in v_clean.lower():
-                    hv = 1253.6
-            elif "AXISLABEL" in ku or "XUNIT" in ku or "ENERGYTYPE" in ku:
-                if "ke" in v_clean.lower() or "kinetic" in v_clean.lower():
-                    x_type = "KE"
-            elif ku in ("TITLE", "NAME", "REGION", "SPACE"):
-                if v_clean:
-                    region_name = v_clean
+                    hv = float(f"{val:.6g}")
+            elif prop_key == "DS_ANPROPID_PASS":
+                val = _to_float(v_clean, None)
+                if val is not None:
+                    pe = float(f"{val:.6g}")
+            elif prop_key == "DS_ACPROPID_ACQ_TIME":
+                val = _to_float(v_clean, None)
+                if val is not None:
+                    dwell = float(f"{val:.6g}")
+            elif prop_key == "DS_ACPROPID_PERIODS":
+                sweeps = max(1, _to_int(v_clean, 1))
             continue
-        if in_data:
-            for tok in s.replace(",", " ").split():
+
+        if section == "SPACEAXES" and "=" in s:
+            _, spec = s.split("=", 1)
+            parts = [p.strip().strip("'") for p in spec.split(",")]
+            if len(parts) >= 2:
+                x_start = _to_float(parts[0], x_start)
+                x_step = _to_float(parts[1], x_step)
+                # Thermo Avantage $FORMAT=4 $SPACEAXES stores Kinetic Energy unless explicitly labeled Binding
+                spec_low = spec.lower()
+                if "binding" in spec_low:
+                    x_type = "BE"
+                elif is_format4 or "kinetic" in spec_low or "energy" in spec_low:
+                    x_type = "KE"
+            continue
+
+        if section == "DATA":
+            payload = s.split("=", 1)[1] if s.upper().startswith("LIST@") and "=" in s else s
+            for tok in payload.replace(",", " ").split():
                 try:
                     y_vals.append(float(tok))
                 except ValueError:
@@ -910,8 +972,10 @@ def parse_avg(raw_bytes, filename="spectrum.avg"):
         x_type=x_type,
         hv=hv,
         pass_energy=pe,
+        dwell_time=dwell,
         sweeps=sweeps,
         source_format="avg",
+        metadata={"sample": sample_name, "instrument": instrument},
     )
     return {"format": "avg", "blocks": [blk]}
 
@@ -1093,3 +1157,103 @@ def parse_xps_file(raw_bytes, filename, selected_stream=None):
         return parse_spe(raw_bytes, filename)
 
     return parse_ascii_xy(raw_bytes, filename, fmt=ext.lstrip(".") or "txt")
+
+
+BATCH_XPS_EXTENSIONS = {
+    ".avg", ".vgd", ".vgp", ".vms", ".spe",
+    ".txt", ".xy", ".csv", ".tsv", ".dat", ".asc", ".kal", ".pxt",
+}
+
+
+def batch_convert_to_vamas(items, combine=True):
+    """
+    Convert multiple XPS files (.avg, .vgd, .vgp, .spe, .xy, ...) into VAMAS (.vms),
+    matching Thermo DataSpace_BatchDump -> CasaXPS workflows.
+
+    Returns dict with:
+      filename, mime, content_bytes, blocks, files_converted, errors
+    """
+    all_blocks = []
+    per_file_vms = []
+    used_stems = {}
+    errors = []
+    files_converted = 0
+
+    for rel_name, raw_bytes in items:
+        try:
+            parsed = parse_xps_file(raw_bytes, rel_name)
+        except Exception as exc:
+            errors.append({"file": rel_name, "error": str(exc)})
+            continue
+
+        blocks = parsed.get("blocks") or []
+        if not blocks:
+            errors.append({"file": rel_name, "error": "No spectra found"})
+            continue
+
+        files_converted += 1
+        stem = Path(rel_name).stem
+        # Preserve source file identity in combined multi-block VAMAS when block titles repeat (e.g. "Ti2p Scan")
+        for blk in blocks:
+            bcopy = dict(blk)
+            meta = dict(bcopy.get("metadata") or {})
+            meta.setdefault("source_file", rel_name)
+            bcopy["metadata"] = meta
+            if stem and stem.lower() not in bcopy.get("name", "").lower() and len(items) > 1:
+                bcopy["name"] = f"{bcopy['name']} ({stem})"
+            all_blocks.append(bcopy)
+
+        if not combine:
+            cnt = used_stems.get(stem, 0) + 1
+            used_stems[stem] = cnt
+            out_name = f"{stem}.vms" if cnt == 1 else f"{stem}_{cnt}.vms"
+            per_file_vms.append((out_name, export_vamas(blocks)))
+
+    if not all_blocks:
+        detail = errors[0]["error"] if errors else "No supported XPS files provided"
+        raise ValueError(f"Batch conversion failed: {detail}")
+
+    if combine:
+        out_bytes = export_vamas(all_blocks)
+        return {
+            "filename": "batch-converted.vms",
+            "mime": "text/plain; charset=latin1",
+            "content_bytes": out_bytes,
+            "blocks": all_blocks,
+            "files_converted": files_converted,
+            "errors": errors,
+        }
+
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for out_name, vms_bytes in per_file_vms:
+            zf.writestr(out_name, vms_bytes)
+    return {
+        "filename": "batch-converted-vms.zip",
+        "mime": "application/zip",
+        "content_bytes": zbuf.getvalue(),
+        "blocks": all_blocks,
+        "files_converted": files_converted,
+        "errors": errors,
+    }
+
+
+def batch_convert_b64_payload(files_payload, combine=True):
+    """Shared JSON API helper for batch converting base64-encoded files to .vms or .zip."""
+    import base64
+
+    items = [
+        (f["filename"], base64.b64decode(f["data_b64"]))
+        for f in (files_payload or [])
+        if f.get("filename") and f.get("data_b64")
+    ]
+    res = batch_convert_to_vamas(items, combine=combine)
+    return {
+        "filename": res["filename"],
+        "mime": res["mime"],
+        "data_b64": base64.b64encode(res["content_bytes"]).decode("ascii"),
+        "blocks": res["blocks"],
+        "files_converted": res["files_converted"],
+        "block_count": len(res["blocks"]),
+        "errors": res["errors"],
+    }

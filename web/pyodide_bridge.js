@@ -65,7 +65,7 @@ import numpy as np
 if '/xpslab' not in sys.path:
     sys.path.insert(0, '/xpslab')
 
-from backend.parsers import export_vamas, parse_xps_file
+from backend.parsers import batch_convert_b64_payload, export_vamas, parse_xps_file
 from backend.xps_db import lookup_rsf, query_database
 from backend.xps_engine import (
     compute_background,
@@ -146,6 +146,9 @@ def _xps_dispatch(method, path, qs_json, body_json):
     if path == '/api/export/vms':
         vms_bytes = export_vamas(body['blocks'])
         return '__B64__:' + base64.b64encode(vms_bytes).decode('ascii')
+
+    if path == '/api/batch/vms':
+        return json.dumps(batch_convert_b64_payload(body.get('files'), combine=bool(body.get('combine', True))))
 
     raise ValueError(f'Unknown endpoint: {path}')
 `);
