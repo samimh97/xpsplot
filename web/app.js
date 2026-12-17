@@ -1351,6 +1351,11 @@
       const svg = plotter.exportSVG();
       if (svg) downloadText('xpsplot-spectrum.svg', svg, 'image/svg+xml');
     });
+    $('#btnFigure').addEventListener('click', () => {
+      if (!window.XPSFigure) return toast('Figure module failed to load', true);
+      Promise.all(state.blocks.map((b) => (b.components && b.components.length && !b.fitResult ? ensureComponentCurves(b).catch(() => null) : null)))
+        .then(() => window.XPSFigure.open({ state, toast }));
+    });
     $('#btnExportPng').addEventListener('click', async () => {
       const blk = activeBlock();
       if (blk && blk.components && blk.components.length && !blk.fitResult) {

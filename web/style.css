@@ -209,3 +209,20 @@ td input.wide { width: 110px; }
 .bd-box { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; }
 .bd-hdr { display: flex; justify-content: space-between; align-items: center; font-size: 14px; color: var(--accent-text); }
 .bd-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+
+/* Publication figure dialog */
+.fig-dialog { border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text); padding: 0; width: min(1200px, 96vw); max-height: 94vh; }
+.fig-dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+.fg-box { display: flex; flex-direction: column; max-height: 92vh; }
+.fg-hdr { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--border); }
+.fg-body { display: flex; gap: 14px; padding: 12px 14px; overflow: hidden; min-height: 0; flex: 1; }
+.fg-controls { flex: 0 0 330px; overflow-y: auto; padding-right: 6px; }
+.fg-group { border: 1px solid var(--border); border-radius: 6px; margin: 0 0 8px; padding: 4px 8px 6px; }
+.fg-group legend { font-size: 11px; opacity: .75; padding: 0 4px; }
+.fg-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 3px 0; font-size: 12px; }
+.fg-row.chk { justify-content: flex-start; }
+.fg-row select, .fg-row input[type=number], .fg-row input[type=text] { width: 165px; }
+.fg-preview { flex: 1; min-width: 0; overflow: auto; }
+.fg-paper { background: #fff; padding: 8px; border-radius: 4px; box-shadow: 0 1px 6px rgba(0,0,0,.4); }
+.fg-paper svg { display: block; width: 100%; height: auto; }
+.fg-actions { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--border); }
