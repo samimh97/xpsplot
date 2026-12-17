@@ -44,7 +44,7 @@
     layout: 'grid', cols: 1, offset: 0.55, panelLetters: false, letterStyle: '(a)', coreLabel: 'tr',
     dataStyle: 'dots', dotSize: 1.5, dataColor: '#000000', lwData: 0.6,
     showBg: true, showEnv: true, showComps: true, fillComps: true, fillAlpha: 0.30, showResidual: true, resPos: 'top', resFrac: 0.2,
-    peakLabels: 'name', legend: 'none', legendInfo: 'be', palette: 'okabe', lwFit: 1.0, lwComp: 0.6,
+    peakLabels: 'name', legend: 'none', legendInfo: 'be', legData: true, legEnv: true, legBg: true, legComps: true, legendFrame: false, fsLegend: 6.5, labels: {}, palette: 'okabe', lwFit: 1.0, lwComp: 0.6,
     xRange: 'data', regionPad: 1.5, xMin: '', xMax: '', minorTicks: true, mirrorTicks: true, ticksIn: true, yTicks: 'none', normalize: 'none',
     xLabel: '', yLabel: '', lwAxis: 0.6,
     font: 'Arial', fsAxis: 8, fsTick: 7, fsLabel: 6.5, fsPanel: 9, prettyNames: true
@@ -54,29 +54,50 @@
   const f2 = (v) => (Math.round(v * 100) / 100).toString();
   const num = (v, d) => { const n = parseFloat(v); return Number.isFinite(n) ? n : d; };
 
-  /* ---------- text with sub/superscripts (dy-based, so every SVG viewer and editor renders it) ---------- */
-  function rich(s, fs, on) {
-    s = String(s ?? '');
-    if (!on) return esc(s);
+  /* ---------- text with sub/superscripts ----------
+     Explicit markup: ^{4+} or ^2 → superscript, _{3/2} or _2 → subscript (Ti^{4+} 2p_{3/2}, cm^{-1}).
+     With "auto" on, plain text is also formatted the chemistry way: 2p3/2 → 2p₃/₂, Ti4+ → Ti⁴⁺, TiO2 → TiO₂.
+     Rendered as dy-shifted tspans that always return to the baseline, so every SVG viewer and editor shows it. */
+  function autoSegs(s) {
     const re = /(\d[spdf])(\d\/2)|([A-Z][a-z]?)(\d?[+−-])(?![\w])|([A-Za-z)])(\d+)(?![\d/spdf+−-])/g;
-    let out = '', last = 0, shift = 0, m;
-    const piece = (text, size, sh) => {
-      if (!text) return '';
-      const dy = sh - shift; shift = sh;
-      return `<tspan${size ? ` font-size="${f2(size)}"` : ''}${dy ? ` dy="${f2(dy)}"` : ''}>${esc(text).replace(/ /g, '\u00a0')}</tspan>`;
-    };
-    const sub = (t) => piece(t, fs * 0.7, fs * 0.22);
-    const sup = (t) => piece(t, fs * 0.7, -fs * 0.38);
+    const segs = []; let last = 0, m;
+    const push = (t, k) => { if (t) segs.push({ t, k }); };
     while ((m = re.exec(s))) {
-      out += piece(s.slice(last, m.index), 0, 0);
-      if (m[1]) out += piece(m[1], 0, 0) + sub(m[2]);
-      else if (m[3]) out += piece(m[3], 0, 0) + sup(m[4]);
-      else out += piece(m[5], 0, 0) + sub(m[6]);
+      push(s.slice(last, m.index), 0);
+      if (m[1]) { push(m[1], 0); push(m[2], -1); } else if (m[3]) { push(m[3], 0); push(m[4], 1); } else { push(m[5], 0); push(m[6], -1); }
       last = re.lastIndex;
     }
-    return out + piece(s.slice(last), 0, 0);
+    push(s.slice(last), 0);
+    return segs;
   }
-  const plainLen = (s) => String(s ?? '').length;
+  function segments(s, auto) {
+    s = String(s ?? '');
+    const re = /([\^_])(?:\{([^{}]*)\}|([A-Za-z0-9+−*-]))/g;
+    const segs = []; let last = 0, m;
+    const plain = (t) => { if (t) (auto ? autoSegs(t) : [{ t, k: 0 }]).forEach((x) => segs.push(x)); };
+    while ((m = re.exec(s))) {
+      plain(s.slice(last, m.index));
+      const t = m[2] ?? m[3];
+      if (t) segs.push({ t: t.replace(/-/g, '−'), k: m[1] === '^' ? 1 : -1 });
+      last = re.lastIndex;
+    }
+    plain(s.slice(last));
+    return segs;
+  }
+  function rich(s, fs, auto) {
+    let shift = 0, out = '';
+    segments(s, auto).forEach(({ t, k }) => {
+      const sh = k > 0 ? -fs * 0.38 : k < 0 ? fs * 0.22 : 0, dy = sh - shift;
+      shift = sh;
+      out += `<tspan${k ? ` font-size="${f2(fs * 0.7)}"` : ''}${dy ? ` dy="${f2(dy)}"` : ''}>${esc(t).replace(/ /g, ' ')}</tspan>`;
+    });
+    if (shift) out += `<tspan dy="${f2(-shift)}">​</tspan>`;
+    return out;
+  }
+  /** Approximate printed width in pt (sans-serif average glyph ≈ 0.53 em). */
+  function textW(s, fs, auto) {
+    return segments(s, auto).reduce((w, { t, k }) => w + t.length * (k ? 0.7 : 1), 0) * fs * 0.53;
+  }
 
   /* ---------- ticks ---------- */
   function makeTicks(lo, hi, target) {
@@ -101,6 +122,7 @@
     const fr = blk.fitResult && blk.fitResult.components && blk.fitResult.x ? blk.fitResult : null;
     const P = { blk, xs, ys: Array.from(blk.y), fit: null, bg: null, region: null };
     P.title = [blk.element, blk.transition].filter(Boolean).join(' ').trim() || blk.name || '';
+    P.key = blk.name || P.title;
     if (reg && reg.x && reg.bg && reg.x.length === reg.bg.length) P.bg = { x: reg.x.map(X), y: reg.bg };
     if (reg && Number.isFinite(reg.e_start) && Number.isFinite(reg.e_end)) P.region = [X(reg.e_start), X(reg.e_end)];
     if (fr) {
@@ -154,6 +176,33 @@
       return { svg: `<svg xmlns="http://www.w3.org/2000/svg" width="${f2(W / PT)}in" height="${f2(h / PT)}in" viewBox="0 0 ${f2(W)} ${h}"><rect width="100%" height="100%" fill="#fff"/><text x="${f2(W / 2)}" y="60" text-anchor="middle" font-family="${fam}" font-size="9" fill="#555">Select at least one spectrum</text></svg>`, widthIn: W / PT, heightIn: h / PT };
     }
 
+    /* user labels (with ^{sup} / _{sub} markup); blank → default */
+    const L = (key, def) => { const v = S.labels && S.labels[key]; return v != null && String(v).trim() !== '' ? String(v) : def; };
+    const compLabel = (P, c) => L(`c:${P.key}:${c.name}`, c.name);
+    const specLabel = (P) => L(`s:${P.key}`, P.key);
+    const auto = !!S.prettyNames, fsG = num(S.fsLegend, 6.5);
+    const dataKind = S.dataStyle === 'line' ? 'line' : S.dataStyle === 'open' ? 'open' : 'dot';
+    const legendFor = (plist) => {
+      if (S.legend === 'none') return [];
+      if (overlay) return plist.map((Q, qi) => ({ label: specLabel(Q), kind: dataKind, color: pal.comps[qi % pal.comps.length] }));
+      const P = plist[0], items = [];
+      if (S.legData) items.push({ label: L('d', 'Experimental'), kind: dataKind, color: S.dataColor || '#000000' });
+      if (P.fit) {
+        if (S.legEnv && S.showEnv && P.fit.env) items.push({ label: L('e', 'Fit envelope'), kind: 'line', color: pal.env, lw: num(S.lwFit, 1) });
+        if (S.legBg && S.showBg && P.bg) items.push({ label: L('b', 'Background'), kind: 'dash', color: pal.bg });
+        if (S.legComps && S.showComps) P.fit.comps.forEach((c, ci) => {
+          const info = S.legendInfo === 'name' ? '' : S.legendInfo === 'be' ? ` (${c.pos.toFixed(2)} eV)`
+            : ` (${c.pos.toFixed(2)} eV${Number.isFinite(c.pct) ? `, ${c.pct.toFixed(1)}%` : ''})`;
+          items.push({ label: compLabel(P, c) + info, kind: S.fillComps ? 'fill' : 'line', color: pal.comps[ci % pal.comps.length] });
+        });
+      }
+      return items;
+    };
+    const legendSets = overlay ? [legendFor(panels)] : panels.map((P) => legendFor([P]));
+    const legSw = 11, legGap = 3, legPad = 2.5;
+    const legendW = (items) => (items.length ? legSw + legGap + Math.max(...items.map((it) => textW(it.label, fsG, auto))) : 0);
+    const outLegW = S.legend === 'out' ? Math.max(0, ...legendSets.map(legendW)) : 0;
+
     const hasRes = !overlay && S.showResidual && panels.some((P) => P.fit && P.fit.res);
     const yTickMode = S.yTicks === 'auto' && S.normalize === 'none' ? 'auto' : S.yTicks === 'auto' ? 'auto' : 'none';
     const cols = overlay ? 1 : Math.max(1, Math.min(4, Math.round(num(S.cols, 1)), panels.length));
@@ -161,7 +210,7 @@
     const cellW = W / cols;
     const showTop = !overlay && (S.panelLetters || S.coreLabel !== 'none');
     const mL = (yTickMode === 'auto' ? fsT * 3.4 : fsT * 0.6) + fsA * 1.5;
-    const mR = 7, mT = (S.panelLetters ? fsP * 1.35 : 0) + 5, mB = fsT * 1.35 + fsA * 1.55 + 3;
+    const mR = 7 + (outLegW ? outLegW + 8 + (S.legendFrame ? legPad * 2 : 0) : 0), mT = (S.panelLetters ? fsP * 1.35 : 0) + 5, mB = fsT * 1.35 + fsA * 1.55 + 3;
     const plotW = cellW - mL - mR;
     const resH0 = hasRes ? 0 : 0;
     let plotH = plotW * num(S.aspect, 0.78), resH = 0, resGap = 3;
@@ -182,7 +231,7 @@
     out.push(`<g font-family='${fam.replace(/'/g, '')}' fill="#000">`);
     const dataCol = S.dataColor || '#000000';
 
-    const drawPanel = (cx, cy, idx, plist) => {
+    const drawPanel = (cx, cy, idx, plist, legendItems) => {
       const P = plist[0];
       const px = cx + mL, topY = cy + mT;
       const resY = S.resPos === 'bottom' ? topY + plotH + resGap : topY;
@@ -212,7 +261,11 @@
       trans.forEach((T) => { dLo = Math.min(dLo, T.f(T.yLo)); dHi = Math.max(dHi, T.f(T.yHi)); });
       const span = Math.max(dHi - dLo, 1e-12);
       const labelsAbove = !overlay && P.fit && S.showComps && S.peakLabels !== 'none';
-      const yLo = dLo - span * 0.035, yHi = dHi + span * (overlay ? 0.22 : labelsAbove ? (S.peakLabels === 'both' ? 0.30 : 0.2) : 0.1);
+      /* headroom above the tallest data, in pt: peak labels + the panel title row (so they never collide) */
+      const needPt = 5 + (labelsAbove ? (S.peakLabels === 'both' ? 2 : 1) * fsL * 1.15 + 3 : 0)
+        + (!overlay && S.coreLabel !== 'none' && P.title ? fsA * 1.25 + 3 : 0) + (overlay ? plotH * 0.12 : 0);
+      const yLo = dLo - span * 0.035, fTop = Math.min(0.6, Math.max(0.06, needPt / plotH));
+      const yHi = (dHi - fTop * yLo) / (1 - fTop);
       const sy = (v) => py + plotH - (v - yLo) / (yHi - yLo) * plotH;
 
       const id = `clip${idx}`;
@@ -227,7 +280,6 @@
       };
       out.push(`<g clip-path="url(#${id})">`);
       const placed = [];
-      const legendItems = [];
       plist.forEach((Q, qi) => {
         const T = trans[qi], col = overlay ? pal.comps[qi % pal.comps.length] : dataCol;
         if (!overlay && Q.fit) {
@@ -260,9 +312,9 @@
           for (let i = 0; i < Q.xs.length; i += stride) d.push(`M${f2(sx(Q.xs[i]))} ${f2(sy(T.f(Q.ys[i])))}h0`);
           out.push(`<path d="${d.join('')}" fill="none" stroke="${col}" stroke-width="${num(S.dotSize, 1.5)}" stroke-linecap="round"/>`);
         }
-        if (overlay) { // label each stacked spectrum at its right-hand baseline
-          const ty = sy(T.f(T.yLo) + 0.1 * (1 / 1)) ;
-          out.push(`<text x="${f2(px + plotW - 3)}" y="${f2(ty - 1)}" font-size="${fsL}" text-anchor="end" fill="${col}">${rich(Q.blk.name || Q.title, fsL, S.prettyNames)}</text>`);
+        if (overlay && !legendItems.length) { // no legend: label each stacked spectrum just above its right-hand baseline
+          const ty = sy(T.f(T.yLo) + 0.1);
+          out.push(`<text x="${f2(px + plotW - 3)}" y="${f2(ty - 1)}" font-size="${fsL}" text-anchor="end" fill="${col}">${rich(specLabel(Q), fsL, auto)}</text>`);
         }
       });
       out.push('</g>');
@@ -272,13 +324,17 @@
         const T = trans[0];
         P.fit.comps.forEach((c, ci) => {
           const cc = pal.comps[ci % pal.comps.length];
-          if (S.legend !== 'none') legendItems.push({ c, cc });
           if (S.peakLabels === 'none') return;
           if (c.pos < Math.min(lo, hi) || c.pos > Math.max(lo, hi)) return;
           let top = -Infinity; for (let i = 0; i < c.y.length; i++) if (c.y[i] > top) top = c.y[i];
-          const lines = S.peakLabels === 'be' ? [c.pos.toFixed(1)] : S.peakLabels === 'both' ? [c.name, c.pos.toFixed(1)] : [c.name];
-          const lh = fsL * 1.15, wTxt = Math.max(...lines.map(plainLen)) * fsL * 0.5;
+          const name = compLabel(P, c), be = c.pos.toFixed(1);
+          const lines = S.peakLabels === 'be' ? [be] : S.peakLabels === 'both' ? [name, `(${be})`] : [name];
+          const lh = fsL * 1.15, wTxt = Math.max(...lines.map((ln) => textW(ln, fsL, auto)));
           let x = sx(c.pos); x = Math.min(Math.max(x, px + wTxt / 2 + 1), px + plotW - wTxt / 2 - 1);
+          // sit above the envelope (and data) across the label's whole width, not just above this component
+          for (const [xa, ya] of [[P.fit.x, S.showEnv ? P.fit.env : null], [P.xs, P.ys]]) {
+            if (ya) for (let i = 0; i < xa.length; i++) { const d = Math.abs(sx(xa[i]) - x); if (d <= wTxt / 2 + 1 && ya[i] > top) top = ya[i]; }
+          }
           let yb = sy(T.f(top)) - 3 - (lines.length - 1) * lh;
           for (let k = 0; k < 8; k++) {
             const box = { x0: x - wTxt / 2, x1: x + wTxt / 2, y0: yb - lh, y1: yb + (lines.length - 1) * lh + 2 };
@@ -286,8 +342,8 @@
             yb -= lh * lines.length;
           }
           yb = Math.max(yb, py + lh);
-          const txt = lines.map((ln, li) => `<tspan x="${f2(x)}" dy="${li ? f2(lh) : 0}">${li === 0 && S.peakLabels !== 'be' ? rich(ln, fsL, S.prettyNames) : esc(S.peakLabels === 'both' ? `(${ln})` : ln)}</tspan>`).join('');
-          out.push(`<text x="${f2(x)}" y="${f2(yb)}" font-size="${fsL}" text-anchor="middle" fill="${cc}">${txt}</text>`);
+          const txt = lines.map((ln, li) => `<tspan x="${f2(x)}" dy="${li ? f2(lh) : 0}">${li === 0 && S.peakLabels !== 'be' ? rich(ln, fsL, auto) : esc(ln)}</tspan>`).join('');
+          out.push(`<text x="${f2(x)}" y="${f2(yb)}" font-size="${fsL}" text-anchor="middle" fill="${cc}" stroke="#ffffff" stroke-width="${f2(fsL * 0.22)}" stroke-linejoin="round" paint-order="stroke">${txt}</text>`);
         });
       }
 
@@ -299,7 +355,7 @@
         out.push(`<g clip-path="url(#${id}r)"><line x1="${f2(px)}" y1="${f2(ry(0))}" x2="${f2(px + plotW)}" y2="${f2(ry(0))}" stroke="#888" stroke-width="0.4" stroke-dasharray="2,2"/>`);
         out.push(`<polyline fill="none" stroke="#444" stroke-width="0.5" stroke-linejoin="round" points="${P.fit.x.map((x, i) => `${f2(sx(x))},${f2(ry(r[i]))}`).join(' ')}"/></g>`);
         out.push(`<rect x="${f2(px)}" y="${f2(resY)}" width="${f2(plotW)}" height="${f2(resH)}" fill="none" stroke="#000" stroke-width="${lwAx}"/>`);
-        out.push(`<text x="${f2(px + 3)}" y="${f2(resY + fsL + 1)}" font-size="${fsL}" fill="#444">Residual</text>`);
+        out.push(`<text x="${f2(px + 3)}" y="${f2(resY + fsL + 1)}" font-size="${fsL}" fill="#444" stroke="#ffffff" stroke-width="${f2(fsL * 0.22)}" stroke-linejoin="round" paint-order="stroke">Residual</text>`);
       }
 
       /* frame + ticks */
@@ -354,16 +410,11 @@
       });
       /* axis titles */
       const xl = S.xLabel || (ctx.useKE ? 'Kinetic Energy (eV)' : 'Binding Energy (eV)');
-      out.push(`<text x="${f2(px + plotW / 2)}" y="${f2(bottomEdge + fsT * 1.05 + 2 + fsA * 1.2 + 1)}" font-size="${fsA}" text-anchor="middle">${esc(xl)}</text>`);
-      let yl = S.yLabel;
-      let ylRich = null;
-      if (!yl) {
-        const base = S.normalize !== 'none' || overlay ? 'Normalized intensity (a.u.)' : yTickMode === 'auto' ? 'Intensity (counts)' : 'Intensity (a.u.)';
-        if (yScaleK && !S.yLabel) ylRich = `Intensity (×10<tspan font-size="${f2(fsA * 0.7)}" dy="${f2(-fsA * 0.38)}">${yScaleK}</tspan><tspan dy="${f2(fsA * 0.38)}"> counts)</tspan>`;
-        yl = base;
-      }
+      out.push(`<text x="${f2(px + plotW / 2)}" y="${f2(bottomEdge + fsT * 1.05 + 2 + fsA * 1.2 + 1)}" font-size="${fsA}" text-anchor="middle">${rich(xl, fsA, false)}</text>`);
+      const yl = S.yLabel || (S.normalize !== 'none' || overlay ? 'Normalized intensity (a.u.)'
+        : yTickMode !== 'auto' ? 'Intensity (a.u.)' : yScaleK ? `Intensity (×10^{${yScaleK}} counts)` : 'Intensity (counts)');
       const yx = cx + fsA * 1.05;
-      out.push(`<text transform="translate(${f2(yx)} ${f2(py + plotH / 2)}) rotate(-90)" font-size="${fsA}" text-anchor="middle">${ylRich || esc(yl)}</text>`);
+      out.push(`<text transform="translate(${f2(yx)} ${f2(py + plotH / 2)}) rotate(-90)" font-size="${fsA}" text-anchor="middle">${rich(yl, fsA, false)}</text>`);
 
       /* core-level label, legend, panel letter */
       let cornerRows = { tl: 0, tr: 0, bl: 0, br: 0 };
@@ -372,30 +423,34 @@
         const n = cornerRows[pos]++;
         const x = right ? px + plotW - 4 : px + 4;
         const y = bottom ? py + plotH - 4 - n * size * 1.35 : py + size + 3 + n * size * 1.35;
-        out.push(`<text x="${f2(x)}" y="${f2(y)}" font-size="${size}" text-anchor="${right ? 'end' : 'start'}"${weight ? ` font-weight="${weight}"` : ''}${color ? ` fill="${color}"` : ''}>${text}</text>`);
+        out.push(`<text x="${f2(x)}" y="${f2(y)}" font-size="${size}" text-anchor="${right ? 'end' : 'start'}"${weight ? ` font-weight="${weight}"` : ''}${color ? ` fill="${color}"` : ''} stroke="#ffffff" stroke-width="${f2(size * 0.22)}" stroke-linejoin="round" paint-order="stroke">${text}</text>`);
       };
-      if (!overlay && S.coreLabel !== 'none' && P.title) corner(S.coreLabel, rich(P.title, fsA, S.prettyNames), fsA, '', '');
-      if (!overlay && legendItems.length) {
-        const pos = S.legend, right = pos.endsWith('r'), bottom = pos.startsWith('b'), rh = fsL * 1.4;
-        legendItems.forEach(({ c, cc }, k) => {
-          const n = cornerRows[pos]++;
-          const y = bottom ? py + plotH - 5 - n * rh : py + fsL + 4 + n * rh;
-          const info = S.legendInfo === 'name' ? '' : S.legendInfo === 'be' ? ` (${c.pos.toFixed(2)} eV)` : ` (${c.pos.toFixed(2)} eV, ${Number.isFinite(c.pct) ? c.pct.toFixed(1) + '%' : ''})`;
-          const label = rich(c.name, fsL, S.prettyNames) + esc(info);
-          const wTxt = (plainLen(c.name) + info.length) * fsL * 0.5;
-          const x0 = right ? px + plotW - 4 - wTxt - 14 : px + 4;
-          out.push(`<rect x="${f2(x0)}" y="${f2(y - fsL * 0.8)}" width="9" height="${f2(fsL * 0.8)}" fill="${cc}" fill-opacity="${S.fillComps ? Math.min(1, num(S.fillAlpha, 0.3) + 0.35) : 1}" stroke="${cc}" stroke-width="0.5"/>`);
-          out.push(`<text x="${f2(x0 + 12)}" y="${f2(y)}" font-size="${fsL}">${label}</text>`);
-          void k;
+      if (!overlay && S.coreLabel !== 'none' && P.title) corner(S.coreLabel, rich(L(`t:${P.key}`, P.title), fsA, auto), fsA, '', '');
+      if (legendItems.length) {
+        const pos = S.legend, rh = fsG * 1.45, w = legendW(legendItems), h = legendItems.length * rh;
+        const right = pos === 'tr' || pos === 'br', bottom = pos === 'bl' || pos === 'br';
+        const x0 = pos === 'out' ? px + plotW + 6 + (S.legendFrame ? legPad : 0) : right ? px + plotW - 4 - legPad - w : px + 4 + legPad;
+        const y0 = pos === 'out' ? py + (S.legendFrame ? legPad : 1)
+          : bottom ? py + plotH - 4 - legPad - h : py + 3 + legPad + (cornerRows[pos] || 0) * fsA * 1.35;
+        const g = [];
+        if (S.legendFrame) g.push(`<rect x="${f2(x0 - legPad)}" y="${f2(y0 - legPad)}" width="${f2(w + 2 * legPad)}" height="${f2(h + 2 * legPad)}" fill="#ffffff" stroke="#000" stroke-width="0.4"/>`);
+        legendItems.forEach((it, i) => {
+          const cyy = y0 + i * rh + rh / 2, xa = x0, xb = x0 + legSw, xm = (xa + xb) / 2;
+          if (it.kind === 'dot') g.push(`<path d="M${f2(xm - 3)} ${f2(cyy)}h0M${f2(xm)} ${f2(cyy)}h0M${f2(xm + 3)} ${f2(cyy)}h0" stroke="${it.color}" stroke-width="${num(S.dotSize, 1.5)}" stroke-linecap="round"/>`);
+          else if (it.kind === 'open') g.push(`<circle cx="${f2(xm)}" cy="${f2(cyy)}" r="${f2(num(S.dotSize, 1.5) / 2 + 0.3)}" fill="none" stroke="${it.color}" stroke-width="0.4"/>`);
+          else if (it.kind === 'fill') g.push(`<rect x="${f2(xa + 1)}" y="${f2(cyy - fsG * 0.35)}" width="${f2(legSw - 2)}" height="${f2(fsG * 0.7)}" fill="${it.color}" fill-opacity="${num(S.fillAlpha, 0.3)}" stroke="${it.color}" stroke-width="${num(S.lwComp, 0.6)}"/>`);
+          else g.push(`<line x1="${f2(xa)}" y1="${f2(cyy)}" x2="${f2(xb)}" y2="${f2(cyy)}" stroke="${it.color}" stroke-width="${it.lw || (it.kind === 'dash' ? num(S.lwComp, 0.6) : num(S.lwData, 0.6) + 0.2)}"${it.kind === 'dash' ? ' stroke-dasharray="3,2"' : ''}/>`);
+          g.push(`<text x="${f2(xb + legGap)}" y="${f2(cyy + fsG * 0.35)}" font-size="${fsG}">${rich(it.label, fsG, auto)}</text>`);
         });
+        out.push(`<g class="legend">${g.join('')}</g>`);
       }
       if (S.panelLetters && !overlay) {
         out.push(`<text x="${f2(px - mL * 0.55)}" y="${f2(cy + mT - 3)}" font-size="${fsP}" font-weight="700">${esc(letters(idx))}</text>`);
       }
     };
 
-    if (overlay) drawPanel(0, 0, 0, panels);
-    else panels.forEach((P, i) => drawPanel((i % cols) * cellW, Math.floor(i / cols) * cellH, i, [P]));
+    if (overlay) drawPanel(0, 0, 0, panels, legendSets[0]);
+    else panels.forEach((P, i) => drawPanel((i % cols) * cellW, Math.floor(i / cols) * cellH, i, [P], legendSets[i]));
     out.push('</g>');
     void showTop;
 
@@ -473,11 +528,15 @@
       ['showResidual', 'Residual strip', 'check'],
       ['resPos', 'Residual position', 'select', [['top', 'Above the spectrum'], ['bottom', 'Below the spectrum']]],
       ['peakLabels', 'Peak labels', 'select', [['name', 'Name'], ['be', 'Binding energy'], ['both', 'Name + binding energy'], ['none', 'None']]],
-      ['legend', 'Legend', 'select', [['none', 'None'], ['tl', 'Top left'], ['tr', 'Top right'], ['bl', 'Bottom left'], ['br', 'Bottom right']]],
-      ['legendInfo', 'Legend details', 'select', [['name', 'Name'], ['be', 'Name + BE'], ['all', 'Name + BE + area %']]],
       ['palette', 'Colours', 'select', Object.entries(PALETTES).map(([k, v]) => [k, v.label])],
       ['lwFit', 'Envelope width (pt)', 'number', { min: 0.2, max: 3, step: 0.1 }],
       ['lwComp', 'Component width (pt)', 'number', { min: 0.2, max: 3, step: 0.1 }]]],
+    ['Legend', [
+      ['legend', 'Legend', 'select', [['none', 'None'], ['tl', 'Inside, top left'], ['tr', 'Inside, top right'], ['bl', 'Inside, bottom left'], ['br', 'Inside, bottom right'], ['out', 'Outside, right']]],
+      ['legData', 'Experimental data', 'check'], ['legEnv', 'Fit envelope', 'check'], ['legBg', 'Background', 'check'], ['legComps', 'Components', 'check'],
+      ['legendInfo', 'Component details', 'select', [['name', 'Name'], ['be', 'Name + BE'], ['all', 'Name + BE + area %']]],
+      ['legendFrame', 'Frame around legend', 'check'],
+      ['fsLegend', 'Font size (pt)', 'number', { min: 4, max: 14, step: 0.5 }]]],
     ['Axes', [
       ['xRange', 'X range', 'select', [['data', 'Whole scan'], ['region', 'Fit region ± pad'], ['manual', 'Manual']]],
       ['regionPad', 'Region padding (eV)', 'number', { min: 0, max: 20, step: 0.5 }],
@@ -491,7 +550,7 @@
       ['font', 'Font', 'select', Object.keys(FONTS).map((k) => [k, k])],
       ['fsAxis', 'Axis title (pt)', 'number', { min: 4, max: 16, step: 0.5 }], ['fsTick', 'Tick labels (pt)', 'number', { min: 4, max: 14, step: 0.5 }],
       ['fsLabel', 'Peak labels (pt)', 'number', { min: 4, max: 14, step: 0.5 }], ['fsPanel', 'Panel letters (pt)', 'number', { min: 5, max: 18, step: 0.5 }],
-      ['prettyNames', 'Sub/superscripts (2p3/2, Ti4+, TiO2)', 'check']]]
+      ['prettyNames', 'Auto sub/superscripts (2p3/2, Ti4+, TiO2)', 'check']]]
   ];
 
   let dlg = null;
@@ -501,6 +560,7 @@
     const blocks = app.state.blocks;
     if (!blocks.length) return app.toast('Open or load a spectrum first', true);
     const spec = Object.assign({}, DEFAULTS, loadSaved());
+    spec.labels = Object.assign({}, spec.labels || {});
     const ctxOf = () => ({ useKE: !!app.state.useKE, reverseBE: app.state.reverseBE !== false, regionIdx: app.state.activeRegionIdx || 0 });
     let selected;
     const checked = [...(app.state.checked || [])].filter((i) => blocks[i]);
@@ -524,6 +584,9 @@
         <div class="fg-controls">
           <fieldset class="fg-group"><legend>Spectra (panels, in this order)</legend><div id="fgBlocks"></div></fieldset>
           ${FIELDS.map(([g, fs]) => `<fieldset class="fg-group"><legend>${esc(g)}</legend>${fs.map(fieldHtml).join('')}</fieldset>`).join('')}
+          <fieldset class="fg-group"><legend>Labels</legend>
+            <div class="fg-hint">Blank = default. Superscript <code>^{4+}</code>, subscript <code>_{3/2}</code>: <code>Ti^{4+} 2p_{3/2}</code> → Ti<sup>4+</sup> 2p<sub>3/2</sub>. Also works in the axis titles.</div>
+            <div id="fgLabels"></div></fieldset>
         </div>
         <div class="fg-preview"><div id="fgPreview" class="fg-paper"></div><div id="fgInfo" class="muted mono"></div></div>
       </div>
@@ -555,12 +618,27 @@
     const renderBlocks = () => {
       $('#fgBlocks').innerHTML = blocks.map((b, i) => `<label class="fg-row chk"><input type="checkbox" data-i="${i}"${selected.has(i) ? ' checked' : ''}> ${esc(b.name || `Block ${i + 1}`)}${b.fitResult ? ' <span class="muted">· fit</span>' : ''}</label>`).join('');
     };
+    const keyOf = (b) => b.name || [b.element, b.transition].filter(Boolean).join(' ').trim() || '';
+    const labRow = (key, title, def) => `<label class="fg-row"><span>${esc(title)}</span><input type="text" data-lab="${esc(key)}" placeholder="${esc(def)}" value="${esc(spec.labels[key] || '')}"></label>`;
+    const renderLabels = () => {
+      const parts = [];
+      if (spec.layout !== 'overlay') parts.push(labRow('d', 'Experimental data', 'Experimental'), labRow('e', 'Fit envelope', 'Fit envelope'), labRow('b', 'Background', 'Background'));
+      chosen().forEach((b) => {
+        const k = keyOf(b), title = [b.element, b.transition].filter(Boolean).join(' ').trim() || k;
+        parts.push(`<div class="fg-sub">${esc(b.name || title)}</div>`);
+        if (spec.layout === 'overlay') parts.push(labRow(`s:${k}`, 'Spectrum label', k));
+        else parts.push(labRow(`t:${k}`, 'Panel title', title));
+        const comps = (b.fitResult && b.fitResult.components) || (spec.layout !== 'overlay' && b.components) || [];
+        if (spec.layout !== 'overlay') comps.forEach((c) => parts.push(labRow(`c:${k}:${c.name}`, `Peak "${c.name}"`, c.name)));
+      });
+      $('#fgLabels').innerHTML = parts.join('');
+    };
     const syncVisibility = () => {
       const show = (key, on) => { const el = $(`#fg_${key}`); if (el) el.closest('.fg-row').style.display = on ? '' : 'none'; };
       show('widthIn', spec.preset === 'custom'); show('aspect', spec.heightMode === 'auto'); show('heightIn', spec.heightMode === 'fixed');
       show('cols', spec.layout === 'grid'); show('offset', spec.layout === 'overlay');
       show('regionPad', spec.xRange === 'region'); show('xMin', spec.xRange === 'manual'); show('xMax', spec.xRange === 'manual');
-      show('legendInfo', spec.legend !== 'none'); show('dotSize', spec.dataStyle !== 'line'); show('letterStyle', !!spec.panelLetters);
+      ['legendInfo', 'legData', 'legEnv', 'legBg', 'legComps', 'legendFrame', 'fsLegend'].forEach((k) => show(k, spec.legend !== 'none')); show('dotSize', spec.dataStyle !== 'line'); show('letterStyle', !!spec.panelLetters);
     };
     let current = null, timer = null;
     const chosen = () => [...selected].sort((a, b) => a - b).map((i) => blocks[i]);
@@ -578,17 +656,25 @@
     };
     const schedule = () => { clearTimeout(timer); timer = setTimeout(refresh, 90); };
 
-    setControls(); renderBlocks(); refresh();
-    dlg.addEventListener('input', (e) => { if (e.target.dataset && e.target.dataset.i !== undefined) return; readControls(); schedule(); });
-    dlg.addEventListener('change', (e) => {
-      if (e.target.dataset && e.target.dataset.i !== undefined) {
-        const i = +e.target.dataset.i; if (e.target.checked) selected.add(i); else selected.delete(i); schedule(); return;
-      }
+    setControls(); renderBlocks(); renderLabels(); refresh();
+    dlg.addEventListener('input', (e) => {
+      const ds = e.target.dataset || {};
+      if (ds.lab !== undefined) { const v = e.target.value; if (v.trim()) spec.labels[ds.lab] = v; else delete spec.labels[ds.lab]; schedule(); return; }
+      if (ds.i !== undefined) return;
       readControls(); schedule();
+    });
+    dlg.addEventListener('change', (e) => {
+      const ds = e.target.dataset || {};
+      if (ds.lab !== undefined) return;
+      if (ds.i !== undefined) {
+        const i = +ds.i; if (e.target.checked) selected.add(i); else selected.delete(i); renderLabels(); schedule(); return;
+      }
+      const relabel = e.target.id === 'fg_layout';
+      readControls(); if (relabel) renderLabels(); schedule();
     });
     const stem = () => { const b = chosen()[0]; return ((b && (b.name || b.element)) || 'xps-figure').replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 40) + (chosen().length > 1 ? '_figure' : ''); };
     $('#fgClose').addEventListener('click', () => dlg.close());
-    $('#fgReset').addEventListener('click', () => { Object.assign(spec, DEFAULTS); setControls(); refresh(); });
+    $('#fgReset').addEventListener('click', () => { const labels = spec.labels; Object.assign(spec, DEFAULTS); spec.labels = labels; setControls(); refresh(); });
     $('#fgSvg').addEventListener('click', () => { readControls(); refresh(); download(`${stem()}.svg`, new Blob([current.svg], { type: 'image/svg+xml' })); });
     $('#fgPng').addEventListener('click', async () => {
       readControls(); refresh();
